@@ -7,8 +7,10 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, PointerProperty, StringProperty
 from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator
 
+from .bake import BAKE_MAPS, NUMBERS, constant, is_driven, is_used, parameters, principled
 from .library import SUFFIX, destination, models_folder, shorten
 from .materials import EYE_MAPS, MAPS, KinoraMaterial
+from .model import unit_scale
 
 
 _TREE_ID = 'sourceio.model_definition'
@@ -202,6 +204,86 @@ class SourceIOKinoraPbrMaterialNode(_MaterialNode, Node):
                 elif value != 1:  # Kinora has no number for it, only a map.
                     textures.append((field, role, np.full((4, 4), value, dtype=np.float32)))
         return self._recipe(params, textures)
+
+
+_SIZES = tuple((str(size), str(size), '') for size in (256, 512, 1024, 2048, 4096, 8192))
+
+
+class SourceIOKinoraBakedMaterialNode(_MaterialNode, Node):
+    bl_idname = 'SourceIOKinoraBakedMaterialNode'
+    bl_label = 'Kinora Baked Material'
+    bl_description = "Copies the Principled BSDF of a Blender material, and bakes what its nodes drive into textures"
+    material: PointerProperty(name='Blender material', type=Material)
+    resource_id: StringProperty(options={'HIDDEN'})
+    resolution: EnumProperty(name='Resolution', items=_SIZES, default='2048')
+    alpha_cutoff: FloatProperty(name='Alpha cutoff', default=0.5, min=0, max=1,
+                                description='Alpha below which the surface is cut out')
+    translucency: FloatProperty(name='Translucency', min=0, max=1,
+                                description='Light that shines through thin parts such as ears')
+    thickness: FloatProperty(name='Thickness (m)', min=0, soft_max=0.1, precision=3,
+                             description='Thickness of the glass; 0 is a thin wall')
+    attenuation_color: FloatVectorProperty(name='Absorption', size=3, subtype='COLOR', default=(1, 1, 1), min=0, max=1)
+    attenuation_distance: FloatProperty(name='Absorption distance (m)', min=0, soft_max=1, precision=3,
+                                        description='0 absorbs nothing')
+    # A tick and a resolution for each map.
+    __annotations__.update({f'use_{field}': BoolProperty(name=label, default=label != 'Occlusion',
+                                                         description=f'Bake {label} into a texture')
+                            for label, field, _ in BAKE_MAPS})
+    __annotations__.update({f'size_{field}': EnumProperty(name=f'{label} resolution', default='NODE', items=(
+        ('NODE', 'Default', 'Resolution of the node'), *_SIZES)) for label, field, _ in BAKE_MAPS})
+
+    def init(self, context):
+        self.width = 280
+        self.resource_id = uuid4().hex
+        self.outputs.new(SourceIOKinoraMaterialSocket.bl_idname, 'Material')
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, 'material')
+        layout.prop(self, 'resolution')
+        if self.material is None:
+            return
+        try:
+            shader = principled(self.material)
+        except ValueError as exc:
+            layout.label(text=str(exc), icon='ERROR')
+            return
+        column = layout.column(align=True)
+        for label, field, _ in BAKE_MAPS:
+            if is_driven(shader, label):
+                row = column.row(align=True)
+                row.prop(self, f'use_{field}')
+                size = row.row(align=True)
+                size.active = getattr(self, f'use_{field}')
+                size.prop(self, f'size_{field}', text='')
+        for label, _ in NUMBERS:
+            if is_used(shader, label) and constant(shader.inputs[label]) is None:
+                layout.label(text=f'{label}: Kinora takes only a number', icon='ERROR')
+        if constant(shader.inputs['Alpha']) is None and self.material.surface_render_method != 'BLENDED':
+            layout.prop(self, 'alpha_cutoff')
+        if constant(shader.inputs['Subsurface Weight']) != 0:
+            layout.prop(self, 'translucency')
+        if constant(shader.inputs['Transmission Weight']) != 0:
+            layout.prop(self, 'thickness')
+            if self.thickness:
+                layout.prop(self, 'attenuation_color')
+                layout.prop(self, 'attenuation_distance')
+
+    def recipe(self, resolve):
+        if self.material is None:
+            raise ValueError(f'{self.name}: select the Blender material to bake')
+        sizes = {field: int(self.resolution if getattr(self, f'size_{field}') == 'NODE'
+                            else getattr(self, f'size_{field}'))
+                 for _, field, _ in BAKE_MAPS if getattr(self, f'use_{field}')}
+        params, maps = parameters(self.material, sizes, unit_scale(bpy.context.scene) * 0.0254)
+        if params['alpha_mode'] == 'mask':
+            params['alpha_cutoff'] = self.alpha_cutoff
+        shader = principled(self.material)
+        if self.translucency and constant(shader.inputs['Subsurface Weight']) != 0:
+            params['translucency'] = self.translucency
+        if self.thickness and constant(shader.inputs['Transmission Weight']) != 0:
+            params.update(thickness=self.thickness, attenuation_color=tuple(self.attenuation_color),
+                          attenuation_distance=self.attenuation_distance)
+        return self._recipe(params, maps)
 
 
 class SourceIOKinoraEyeMaterialNode(_MaterialNode, Node):
@@ -442,8 +524,8 @@ class SOURCEIO_KINORA_OT_export_materials(Operator):
         return {'FINISHED'}
 
 
-_NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraPbrMaterialNode, SourceIOKinoraEyeMaterialNode,
-          SourceIOKinoraSkinFamilyNode)
+_NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraBakedMaterialNode, SourceIOKinoraPbrMaterialNode,
+          SourceIOKinoraEyeMaterialNode, SourceIOKinoraSkinFamilyNode)
 
 class SOURCEIO_KINORA_MT_add(Menu):
     bl_idname = 'SOURCEIO_KINORA_MT_add'

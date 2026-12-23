@@ -64,12 +64,13 @@ def export_materials(api, output):
     path = destination(output.model_path)
     if not path.is_file():
         raise ValueError(f'{path} does not exist; export the whole model first')
-    rows = _linked_materials(api, output, api.GraphResolver())
+    resolve = api.GraphResolver()
+    rows = _linked_materials(api, output, resolve)
     if not rows:
         raise ValueError('Link a Kinora material to the output first')
     with TemporaryDirectory(prefix='.kinora-export-', dir=path.parent) as folder:
         stage = Path(folder)
-        materials = Materials(api, rows, path.parent, writer, stage)
+        materials = Materials(api, rows, path.parent, writer, stage, api.collect_model(output, resolve))
         skipped = materials.update_exported()
         if len(skipped) == len(rows):
             raise ValueError('The exported model does not use these materials yet; export the whole model once')
@@ -101,7 +102,7 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False):
     staging_parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.kinora-export-', dir=staging_parent) as folder:
         stage = Path(folder)
-        materials = Materials(api, linked_materials, parent, writer, stage)
+        materials = Materials(api, linked_materials, parent, writer, stage, source)
         payload, skeleton = encode_model(api, source, identity, path.stem, unit_scale(scene), materials)
         rig = None if source.sfm_rig is None else encode_rig(api, source.sfm_rig, skeleton, identity, payload['attachments'])
         staged_model = stage / path.name

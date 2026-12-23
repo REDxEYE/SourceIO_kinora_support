@@ -27,7 +27,7 @@ It also works as a legacy add-on: put the folder `SourceIO_kinora_support` into 
 1. Open a node editor, choose **SourceIO Model Definition**, and create a node tree.
 2. Add **Geometry** and **Model entry**, and pick your mesh.
 3. Add **Kinora > Kinora model output** and connect the model entry to **Models**.
-4. Add a **Kinora PBR Material** for each Blender material of the mesh, and connect them to **Materials**.
+4. Add a **Kinora Baked Material** for each Blender material of the mesh, and connect them to **Materials**. It copies the Principled BSDF and bakes what its nodes drive. To link textures yourself, use **Kinora PBR Material**.
 5. Type a name such as `props/lamp` into **Model**, and press **Export Kinora Model**.
 6. In Kinora, use **Rescan Library**.
 
@@ -43,6 +43,7 @@ The add-on finds your Kinora library by itself. Exporting again writes only what
 | Attachments | :heavy_check_mark: |
 | Shape keys, flex controllers and flex rules | :heavy_check_mark: |
 | PBR materials with textures | :heavy_check_mark: |
+| Blender materials (Principled BSDF), baked | :heavy_check_mark: With subsurface, coat, sheen, glass and thin film |
 | Helper, axis and aim bones | :heavy_check_mark: |
 | SFM rig, as an editable Kinora rig | :heavy_check_mark: No finger curl sliders or foot roll |
 | Eyeballs that turn to look | :heavy_check_mark: Eyelids do not follow the look |

@@ -7,6 +7,8 @@ from uuid import UUID
 import bpy
 import numpy as np
 
+from .bake import BakedMap, Baker
+
 
 MAPS = (
     ('Base color', 'base_color', 'color'),
@@ -38,8 +40,11 @@ class KinoraMaterial:
 
 
 class Materials:
-    def __init__(self, api, recipes, parent, writer, stage):
+    def __init__(self, api, recipes, parent, writer, stage, source=None):
+        """``source``: the linked parts of the model, for the materials that are baked."""
         self.api = api
+        self.baker = Baker(source)
+        self.bakes = None
         self.parent = parent
         self.writer = writer
         self.stage = stage
@@ -85,6 +90,17 @@ class Materials:
         if not existing.is_file() or not cmp(staged, existing, shallow=False):
             self.artifacts.append(relative)
         return base
+
+    def _stage_baked(self, stem, value):
+        fingerprint = f'{self.writer.__version__}:{sha256(self.baker.digest(value).encode()).hexdigest()}'
+        relative = Path('textures', stem + '.ktx2')
+        if self.writer.texture_fingerprint(self.parent / relative) == fingerprint:
+            return
+        staged = self.stage / relative
+        staged.parent.mkdir(exist_ok=True)
+        self.writer.write_texture(staged, dict(role=value.role, fingerprint=fingerprint,
+                                               source=self._computed(self.bakes.pixels(value), value.role)))
+        self.artifacts.append(relative)
 
     def _stage_texture(self, stem, role, source, axes):
         # The file tells what it was made from, so that an unchanged texture is not compressed again.
@@ -142,6 +158,10 @@ class Materials:
         value, axes = self._unwrap(value, role)
         stem = self.texture_names[id(value), role, axes]
         if stem in self.textures:
+            return stem
+        if isinstance(value, BakedMap):
+            self._stage_baked(stem, value)
+            self.textures.add(stem)
             return stem
         plain = isinstance(value, (self.api.ImageSourceRecipe, self.api.ExternalTextureSourceRecipe))
         if plain and role in _WRITER_ROLES:
@@ -203,11 +223,14 @@ class Materials:
             payload = dict(path=f'materials/{base}.vmt', params=params)
             if recipe.shader is not None:
                 payload['shader'] = recipe.shader
-            for field, role, source in recipe.textures:
-                params[field if recipe.shader else field + '_map'] = dict(file=self._texture(source, role))
+            with self.baker.session([value for _, _, value in recipe.textures
+                                     if isinstance(value, BakedMap)]) as self.bakes:
+                for field, role, source in recipe.textures:
+                    params[field if recipe.shader else field + '_map'] = dict(file=self._texture(source, role))
             stem = self._stage_material(base, payload)
             # The studio lists and watches only the materials of slots with a path.
-            record.update(file=stem, path=payload['path'], requires_tangents='normal_map' in params)
+            record.update(file=stem, path=payload['path'], requires_tangents=bool(
+                params.keys() & {'normal_map', 'coat_normal_map', 'anisotropic_map'} or params.get('anisotropic')))
             self.shaders[len(self.records)] = recipe.shader
         elif name:
             stem = self._existing.get(name.casefold())
