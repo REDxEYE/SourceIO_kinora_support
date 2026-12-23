@@ -8,7 +8,7 @@ import bpy
 import numpy as np
 
 from .library import destination, ensure_root, models_folder
-from .materials import Materials, PbrMaterial
+from .materials import KinoraMaterial, Materials
 from .model import encode_model, unit_scale
 from .rig import encode_rig, preserve_legacy_operator_ids
 
@@ -50,10 +50,10 @@ def _fingerprint(writer, payload):
 
 
 def _linked_materials(api, output, resolve):
-    rows = list(api.many_inputs(output, 'Materials', resolve, PbrMaterial))
+    rows = list(api.many_inputs(output, 'Materials', resolve, KinoraMaterial))
     for node in resolve.upstream(output):
         if node.bl_idname == 'SourceIOKinoraSkinFamilyNode' and not node.mute:
-            rows.extend(api.many_inputs(node, 'Materials', resolve, PbrMaterial))
+            rows.extend(api.many_inputs(node, 'Materials', resolve, KinoraMaterial))
     return {id(row): row for row in rows}.values()
 
 
@@ -66,7 +66,7 @@ def export_materials(api, output):
         raise ValueError(f'{path} does not exist; export the whole model first')
     rows = _linked_materials(api, output, api.GraphResolver())
     if not rows:
-        raise ValueError('Link a Kinora PBR Material to the output first')
+        raise ValueError('Link a Kinora material to the output first')
     with TemporaryDirectory(prefix='.kinora-export-', dir=path.parent) as folder:
         stage = Path(folder)
         materials = Materials(api, rows, path.parent, writer, stage)

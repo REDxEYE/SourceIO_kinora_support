@@ -45,8 +45,8 @@ The add-on finds your Kinora library by itself. Exporting again writes only what
 | PBR materials with textures | :heavy_check_mark: |
 | Helper, axis and aim bones | :heavy_check_mark: |
 | SFM rig, as an editable Kinora rig | :heavy_check_mark: No finger curl sliders or foot roll |
+| Eyeballs that turn to look | :heavy_check_mark: Eyelids do not follow the look |
 | Jiggle bones | :x: |
-| Eyeballs | :x: |
 | Vertex animation | :x: |
 
 A linked feature that is not supported stops the export with a message.

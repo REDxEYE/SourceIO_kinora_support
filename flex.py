@@ -29,6 +29,12 @@ class Face:
                 else:
                     self._remapped(control)
 
+    def add_eye_controllers(self):
+        """The sliders that turn the eyes, in degrees; 45 is the range that SourceIO gives them."""
+        for name in ('eyes_updown', 'eyes_rightleft'):
+            if name not in self._places:
+                self._controller(name, -45.0, 45.0, 'eyes')
+
     def _controller(self, name, low, high, kind):
         place = self._places.setdefault(name.casefold(), len(self.controllers))
         if place == len(self.controllers):

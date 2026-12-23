@@ -19,14 +19,22 @@ MAPS = (
     ('Transmission', 'transmission_weight', 'channel'),
     ('Thickness (m)', 'thickness', 'channel'),
 )
+# The same for the EyeRefract shader. An iris and a cornea are laid over the middle of the eye, once.
+EYE_MAPS = (
+    ('Iris', '$iris', 'iris'),
+    ('Cornea', '$corneatexture', 'cornea'),
+    ('Occlusion', '$ambientoccltexture', 'color'),
+)
+_WRITER_ROLES = {'iris': 'color', 'cornea': 'numbers'}
 
 
 @dataclass(frozen=True, slots=True)
-class PbrMaterial:
+class KinoraMaterial:
     material: object
     params: dict
     textures: tuple
     resource_id: str
+    shader: str | None = None  # None is PBR.
 
 
 class Materials:
@@ -41,6 +49,7 @@ class Materials:
         self.bindings = {}
         self.lookup = {}
         self.slots_by_key = {}
+        self.shaders = {}  # Record: the shader of its linked material.
         self.textures = set()
         self.texture_names = {}
         self._existing = {}
@@ -50,20 +59,21 @@ class Materials:
         ids = set()
         for row in recipes:
             if row.resource_id in ids:
-                raise ValueError('Duplicate Kinora material resource ID; recreate the duplicate PBR node')
+                raise ValueError('Duplicate Kinora material resource ID; recreate the duplicate material node')
             ids.add(row.resource_id)
             material = row.material
             key = api.material_key(material)
             if key in self.bindings:
-                raise ValueError(f'Multiple Kinora PBR recipes for {material.name!r}')
+                raise ValueError(f'Multiple Kinora material nodes for {material.name!r}')
             self.bindings[key] = row
             self.lookup.setdefault(material.name.casefold(), []).append(key)
         # The first of the maps that share a texture, by ID, names it: computed pixels have no source node, and an
         # image node of an old file gets its ID only at the export, which a file that is not saved forgets.
         for row in sorted(self.bindings.values(), key=lambda row: row.resource_id):
             for field, role, value in row.textures:
-                value, axes = self._unwrap(value)
-                self.texture_names.setdefault((id(value), role, axes), f'tex_{UUID(row.resource_id).hex}_{field}')
+                value, axes = self._unwrap(value, role)
+                self.texture_names.setdefault((id(value), role, axes),
+                                              f'tex_{UUID(row.resource_id).hex}_{field.lstrip("$")}')
 
     def _stage_material(self, base, payload):
         # The name stays the same, so that a model already exported shows the new version.
@@ -89,7 +99,7 @@ class Materials:
         relative = Path('textures', stem + '.ktx2')
         if self.writer.texture_fingerprint(self.parent / relative) == fingerprint:
             return
-        payload = dict(role=role, source=source, fingerprint=fingerprint)
+        payload = dict(role=_WRITER_ROLES.get(role, role), source=source, fingerprint=fingerprint)
         if axes:
             payload['clamp'] = axes
         staged = self.stage / relative
@@ -107,7 +117,7 @@ class Materials:
                                  'put a Split Channels node before it, and before its Texture Clamp node')
             value = value[..., None]
         elif not isinstance(value, np.ndarray) or value.ndim != 3:
-            raise ValueError('Base color, Normal and Emission of a Kinora PBR Material take a texture; '
+            raise ValueError('A color or Normal input of a Kinora material takes a texture; '
                              'put a Combine Channels node before a single channel')
         if not np.isfinite(value).all():
             raise ValueError('A computed texture contains invalid numbers')
@@ -115,23 +125,28 @@ class Materials:
         # Equal bytes in RGB give BC4; floats would give an uncompressed 16-bit texture.
         pixels = np.full((height, width, 4), 255, dtype=np.uint8)
         pixels[..., :4 if channels == 4 else 3] = np.rint(np.clip(value, 0, 1) * 255)
+        if role == 'iris' and (pixels[..., 3] == pixels[0, 0, 3]).all():
+            pixels[..., 3] = 0  # The alpha is the noise of the cornea; a plain picture has none.
         # SourceIO's texture nodes work on the stored values of images, which are sRGB for colors.
         return dict(kind='rgba', width=width, height=height, pixels=pixels, dtype='u8', rows='bottom_up',
-                    color_space='srgb' if role == 'color' else 'linear', alpha='straight')
+                    color_space='srgb' if role in {'color', 'iris'} else 'linear', alpha='straight')
 
-    def _unwrap(self, value):
+    def _unwrap(self, value, role):
         """The texture and the axes that it is clamped on."""
+        axes = ''
         if isinstance(value, self.api.ClampedTexture):
-            return value.value, 'u' * value.clamp_u + 'v' * value.clamp_v
-        return value, ''
+            value, axes = value.value, 'u' * value.clamp_u + 'v' * value.clamp_v
+        return value, 'uv' if role in _WRITER_ROLES else axes
 
     def _texture(self, value, role):
-        value, axes = self._unwrap(value)
+        value, axes = self._unwrap(value, role)
         stem = self.texture_names[id(value), role, axes]
         if stem in self.textures:
             return stem
-        if role == 'channel' or not isinstance(value, (self.api.ImageSourceRecipe,
-                                                       self.api.ExternalTextureSourceRecipe)):
+        plain = isinstance(value, (self.api.ImageSourceRecipe, self.api.ExternalTextureSourceRecipe))
+        if plain and role in _WRITER_ROLES:
+            source = self._computed(self.api.texture_pixels(value), role)
+        elif role == 'channel' or not plain:
             source = self._computed(value, role)
         elif isinstance(value, self.api.ExternalTextureSourceRecipe):
             path = Path(bpy.path.abspath(value.path)).resolve(strict=True)
@@ -185,10 +200,15 @@ class Materials:
         if recipe is not None:
             base = f'mat_{UUID(recipe.resource_id).hex}'
             params = recipe.params.copy()
+            payload = dict(path=f'materials/{base}.vmt', params=params)
+            if recipe.shader is not None:
+                payload['shader'] = recipe.shader
             for field, role, source in recipe.textures:
-                params[field + '_map'] = dict(file=self._texture(source, role))
-            stem = self._stage_material(base, dict(path=f'materials/{base}.vmt', params=params))
-            record.update(file=stem, requires_tangents='normal_map' in params)
+                params[field if recipe.shader else field + '_map'] = dict(file=self._texture(source, role))
+            stem = self._stage_material(base, payload)
+            # The studio lists and watches only the materials of slots with a path.
+            record.update(file=stem, path=payload['path'], requires_tangents='normal_map' in params)
+            self.shaders[len(self.records)] = recipe.shader
         elif name:
             stem = self._existing.get(name.casefold())
             if stem is None and name.casefold() in self._existing:

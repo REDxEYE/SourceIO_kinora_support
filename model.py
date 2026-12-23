@@ -1,4 +1,4 @@
-from math import radians
+from math import radians, tan
 
 import numpy as np
 from mathutils import Euler, Matrix
@@ -132,6 +132,34 @@ class Skeleton:
     def point(self, world):
         return BASIS @ (self.from_world @ (*world, 1.0))[:3] * self.scale
 
+    def eyes(self, entries, attachments):
+        """The eyeballs of the model. Adds the attachment that the eyes look from, unless there is one."""
+        recipes = [eye for entry in entries for eye in entry.eyeballs]
+        if not recipes:
+            return []
+        length = self.scale * np.cbrt(abs(np.linalg.det(self.from_world[:3, :3])))
+        result = []
+        for eye in recipes:
+            bone = self.index(eye.bone)
+            to_bone = np.linalg.inv(self.bind[eye.bone])
+            forward, _, up = to_bone[:3, :3].T.tolist()  # The model looks along X in Kinora.
+            result.append(dict(name=eye.name, bone=bone, origin=(to_bone @ (*self.point(eye.position), 1))[:3].tolist(),
+                               up=up, forward=forward, radius=float(eye.diameter / 2 * length),
+                               iris_scale=float(1 / (eye.iris_width * length)), z_offset=tan(radians(eye.z_angle))))
+        if all(item['name'].casefold() != 'eyes' for item in attachments):
+            chains = []
+            for eye in recipes:
+                chain = [eye.bone]
+                while (parent := self.parents[chain[-1]]) is not None:
+                    chain.append(parent)
+                chains.append(chain)
+            # The head that the eyes share, not an eye bone, which may turn.
+            shared = next((bone for bone in chains[0] if all(bone in chain for chain in chains)), chains[0][0])
+            centre = np.mean([self.point(eye.position) for eye in recipes], axis=0)
+            matrix = np.linalg.solve(self.bind[shared], local_transform(np.eye(3), centre))
+            attachments.append(dict(name='eyes', bone=self.index(shared), matrix=matrix[:3].tolist()))
+        return result
+
     def attach(self, source, api):
         result = []
         indices = {}
@@ -186,10 +214,27 @@ def _check_geometry(geometry):
         raise ValueError(f'{geometry.key}: collection merge and vertex animation are not supported')
 
 
+def _mark_eyes(entries, groups, meshes, run_materials, shaders):
+    """Tell each run of triangles which eyeball it is, by the Blender material of the eye."""
+    number = 0
+    for entry in entries:
+        for eye in entry.eyeballs:
+            runs = [run for run in groups[entry.geometry.key]
+                    if run_materials[run][0].casefold() == eye.material.casefold()]
+            if not runs:
+                raise ValueError(f'Eyeball {eye.name!r}: no faces of {entry.name!r} use its material {eye.material!r}')
+            for run in runs:
+                if shaders.get(run_materials[run][1], 'EyeRefract') != 'EyeRefract':
+                    raise ValueError(f'Eyeball {eye.name!r}: {eye.material!r} needs a Kinora Eye Material node, '
+                                     'not a PBR one')
+                meshes[run]['eyeball'] = number
+            number += 1
+    for run, (name, record) in enumerate(run_materials):
+        if shaders.get(record) == 'EyeRefract' and 'eyeball' not in meshes[run]:
+            raise ValueError(f'{name!r} is an eye material, but no Eyeball node of its Model entry uses it')
+
+
 def encode_model(api, source, identity, name, scale, materials):
-    for entry in source.models:
-        if entry.eyeballs:
-            raise ValueError(f'{entry.name}: eyeball export is not supported')
     part_choices = [(entry.name, (entry.geometry,)) for entry in source.models]
     part_choices.extend((group.name, group.entries) for group in source.bodygroups)
     owners = {}
@@ -225,9 +270,13 @@ def encode_model(api, source, identity, name, scale, materials):
     face = Face(api, shaped, entries, advanced)
     skeleton = Skeleton(rig, scale)
     attachments = skeleton.attach(source, api)
+    eyeballs = skeleton.eyes(source.models, attachments)
+    if eyeballs:
+        face.add_eye_controllers()
     positions, normals, uvs, tangents, indices = [], [], [], [], []
     weights = []
     meshes, slots, groups = [], {}, {}
+    run_materials = []
     mesh_slots = {}
     for capture in captures.values():
         for mesh in capture.meshes:
@@ -236,6 +285,7 @@ def encode_model(api, source, identity, name, scale, materials):
                 material = materials.slot(mesh.materials[i], mesh.material_keys[i])
                 used[i] = slots.setdefault(material, len(slots))
             mesh_slots[mesh] = used
+    base_records = list(slots)
     rows = materials.skins(slots, source.skinfamilies)
     normal_mapped = {slot for row in rows for slot, material in enumerate(row)
                      if materials.records[material].get('requires_tangents')}
@@ -272,12 +322,14 @@ def encode_model(api, source, identity, name, scale, materials):
                 block = np.asarray(triangles[face_slots == i].ravel() + vertex_offset, dtype=np.uint32)
                 indices.append(block)
                 runs.append(len(meshes))
+                run_materials.append((mesh.materials[i] or '', base_records[slot]))
                 meshes.append(dict(first=first, count=len(block), slot=slot))
                 first += len(block)
             vertex_offset += len(ids)
         groups[geom.key] = runs
     if not indices:
         raise ValueError('Kinora model has no drawable triangles')
+    _mark_eyes(source.models, groups, meshes, run_materials, materials.shaders)
     parts = [dict(name=entry.name, options=[dict(name=entry.name, meshes=groups[entry.geometry.key])])
              for entry in source.models]
     for group in source.bodygroups:
@@ -303,6 +355,8 @@ def encode_model(api, source, identity, name, scale, materials):
     payload = dict(id=identity, name=name, vertices=vertices, indices=np.concatenate(indices), meshes=meshes,
                    materials=materials.records, parts=parts, skins=rows, bones=skeleton.bones,
                    attachments=attachments)
+    if eyeballs:
+        payload['eyeballs'] = eyeballs
     if (flexes := face.payload()) is not None:
         payload['face'] = flexes
     return payload, skeleton

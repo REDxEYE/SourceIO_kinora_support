@@ -8,7 +8,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProp
 from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator
 
 from .library import SUFFIX, destination, models_folder, shorten
-from .materials import MAPS, PbrMaterial
+from .materials import EYE_MAPS, MAPS, KinoraMaterial
 
 
 _TREE_ID = 'sourceio.model_definition'
@@ -47,7 +47,19 @@ class SourceIOKinoraMaterialSocket(NodeSocket):
         return (0.56, 0.42, 0.92, 1)
 
 
-class SourceIOKinoraPbrMaterialNode(_ModelTreeNode, Node):
+class _MaterialNode(_ModelTreeNode):
+    def copy(self, source):
+        self.resource_id = uuid4().hex
+
+    def _recipe(self, params, textures, shader=None):
+        if not self.resource_id:
+            if self.id_data.library is not None:
+                raise ValueError(f'{self.name}: open and save the source blend to assign this material node an ID')
+            self.resource_id = uuid4().hex
+        return KinoraMaterial(self.material, params, tuple(textures), self.resource_id, shader)
+
+
+class SourceIOKinoraPbrMaterialNode(_MaterialNode, Node):
     bl_idname = 'SourceIOKinoraPbrMaterialNode'
     bl_label = 'Kinora PBR Material'
     # A texture linked straight into a channel input goes through Split Channels.
@@ -132,9 +144,6 @@ class SourceIOKinoraPbrMaterialNode(_ModelTreeNode, Node):
                 tree.links.new(splits[source].outputs[saved.get(f'{name.lower()}_channel', 0)],
                                self.inputs[name])
 
-    def copy(self, source):
-        self.resource_id = uuid4().hex
-
     def _uses(self, name):
         return self.inputs[name].is_linked or self.inputs[name].default_value != 0
 
@@ -192,11 +201,45 @@ class SourceIOKinoraPbrMaterialNode(_ModelTreeNode, Node):
                     params[field] = value
                 elif value != 1:  # Kinora has no number for it, only a map.
                     textures.append((field, role, np.full((4, 4), value, dtype=np.float32)))
-        if not self.resource_id:
-            if self.id_data.library is not None:
-                raise ValueError(f'{self.name}: open and save the source blend to assign this PBR node an ID')
-            self.resource_id = uuid4().hex
-        return PbrMaterial(self.material, params, tuple(textures), self.resource_id)
+        return self._recipe(params, textures)
+
+
+class SourceIOKinoraEyeMaterialNode(_MaterialNode, Node):
+    bl_idname = 'SourceIOKinoraEyeMaterialNode'
+    bl_label = 'Kinora Eye Material'
+    bl_description = 'Material of an eye that turns to look; the eye needs an Eyeball node'
+    material: PointerProperty(name='Blender material', type=Material)
+    resource_id: StringProperty(options={'HIDDEN'})
+    dilation: FloatProperty(name='Pupil size', default=0.5, min=0, max=1,
+                            description='0.5 leaves the pupil as the texture has it')
+    parallax_strength: FloatProperty(name='Iris depth', default=0.25, min=0, soft_max=1,
+                                     description='Depth of the iris under the cornea')
+    cornea_strength: FloatProperty(name='Cornea strength', default=1, min=0, soft_max=2,
+                                   description='Strength of the normals of the cornea')
+
+    def init(self, context):
+        self.width = 250
+        self.resource_id = uuid4().hex
+        for label, _, _ in EYE_MAPS:
+            self.inputs.new(_host().TEXTURE_SOCKET_ID, label)
+        self.outputs.new(SourceIOKinoraMaterialSocket.bl_idname, 'Material')
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, 'material')
+        layout.prop(self, 'dilation')
+        if self.inputs['Cornea'].is_linked:
+            layout.prop(self, 'parallax_strength')
+            layout.prop(self, 'cornea_strength')
+
+    def recipe(self, resolve):
+        if self.material is None:
+            raise ValueError(f'{self.name}: select the Blender material of the eye')
+        if not self.inputs['Iris'].is_linked:
+            raise ValueError(f'{self.name}: link a texture to Iris')
+        return self._recipe({'$dilation': self.dilation, '$parallaxstrength': self.parallax_strength,
+                             '$corneabumpstrength': self.cornea_strength},
+                            [(field, role, resolve(self.inputs[label])) for label, field, role in EYE_MAPS
+                             if self.inputs[label].is_linked], 'EyeRefract')
 
 
 class SourceIOKinoraSkinFamilyNode(_ModelTreeNode, Node):
@@ -210,7 +253,7 @@ class SourceIOKinoraSkinFamilyNode(_ModelTreeNode, Node):
 
     def recipe(self, resolve):
         api = _host()
-        recipes = api.many_inputs(self, 'Materials', resolve, PbrMaterial)
+        recipes = api.many_inputs(self, 'Materials', resolve, KinoraMaterial)
         return api.SkinFamilyRecipe(tuple(recipe.material.name for recipe in recipes))
 
 
@@ -399,7 +442,8 @@ class SOURCEIO_KINORA_OT_export_materials(Operator):
         return {'FINISHED'}
 
 
-_NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraPbrMaterialNode, SourceIOKinoraSkinFamilyNode)
+_NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraPbrMaterialNode, SourceIOKinoraEyeMaterialNode,
+          SourceIOKinoraSkinFamilyNode)
 
 class SOURCEIO_KINORA_MT_add(Menu):
     bl_idname = 'SOURCEIO_KINORA_MT_add'
