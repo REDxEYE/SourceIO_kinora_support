@@ -1,0 +1,56 @@
+[![Blender](https://img.shields.io/badge/Blender->=_4.5-orange?logo=blender&logoColor=white)](https://www.blender.org/download)
+[![Discord](https://img.shields.io/discord/554001378532655104?label=Chat&logo=discord&logoColor=white)](https://discord.gg/SF82W6aZ67)
+
+# SourceIO Kinora Support
+
+A Blender add-on that exports models to Kinora. It adds Kinora nodes to the **SourceIO Model Definition** node tree of [SourceIO](https://github.com/REDxEYE/SourceIO), so one graph can export the same model to Source 1 and to Kinora.
+
+Node reference -> [WIKI](https://github.com/REDxEYE/SourceIO_kinora_support/wiki/Nodes)
+
+# Requirements
+
+* Blender 4.5 or newer, on 64-bit Linux or Windows
+* The latest [SourceIO](https://github.com/REDxEYE/SourceIO) from its `master` branch, installed and enabled
+* Kinora. Clamped textures need a recent build; older ones repeat every texture
+
+# Installation
+
+1. Install and enable SourceIO.
+2. Download this repository with **Code > Download ZIP**.
+3. In Blender, open **Edit > Preferences > Add-ons**, choose **Install from Disk** in the menu at the top right, and pick the ZIP.
+4. Enable **SourceIO Kinora Support**.
+
+It also works as a legacy add-on: put the folder `SourceIO_kinora_support` into `scripts/addons`. Use only one of the two ways at a time.
+
+# Usage
+
+1. Open a node editor, choose **SourceIO Model Definition**, and create a node tree.
+2. Add **Geometry** and **Model entry**, and pick your mesh.
+3. Add **Kinora > Kinora model output** and connect the model entry to **Models**.
+4. Add a **Kinora PBR Material** for each Blender material of the mesh, and connect them to **Materials**.
+5. Type a name such as `props/lamp` into **Model**, and press **Export Kinora Model**.
+6. In Kinora, use **Rescan Library**.
+
+The add-on finds your Kinora library by itself. Exporting again writes only what changed, and **Export Materials Only** updates the look without touching the mesh.
+
+# What is exported
+
+| Feature | Export |
+| ------ | ------ |
+| Meshes, normals, UVs, skin weights | :heavy_check_mark: |
+| Skeleton (one armature per model) | :heavy_check_mark: |
+| Bodygroups and skin families | :heavy_check_mark: |
+| Attachments | :heavy_check_mark: |
+| Shape keys, flex controllers and flex rules | :heavy_check_mark: |
+| PBR materials with textures | :heavy_check_mark: |
+| Helper, axis and aim bones | :heavy_check_mark: |
+| SFM rig, as an editable Kinora rig | :heavy_check_mark: No finger curl sliders or foot roll |
+| Jiggle bones | :x: |
+| Eyeballs | :x: |
+| Vertex animation | :x: |
+
+A linked feature that is not supported stops the export with a message.
+
+# License
+
+[MIT](LICENSE), as SourceIO. The compiled Kinora writer in `writer/` is not covered by it: see [its notice](writer/NOTICE.md).
