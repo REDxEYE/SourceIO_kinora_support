@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "sourceio_kinora_support"
+version = "0.1.0"
+name = "SourceIO Kinora Support"
+tagline = "Author Kinora assets in SourceIO model definition trees"
+maintainer = "SourceIO Kinora Support contributors"
+type = "add-on"
+blender_version_min = "4.5.0"
+platforms = ["linux-x64", "windows-x64"]
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Read source artwork and write Kinora assets"
