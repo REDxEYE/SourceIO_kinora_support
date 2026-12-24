@@ -9,12 +9,12 @@ import numpy as np
 
 from .library import destination, ensure_root, models_folder
 from .materials import KinoraMaterial, Materials
-from .model import encode_model, unit_scale
+from .model import KinoraVertexGroups, encode_model, unit_scale
 from .rig import encode_rig, preserve_legacy_operator_ids
 
 
 def _open_writer(api):
-    if not hasattr(api, 'ClampedTexture'):
+    if not hasattr(api, 'used_bones'):
         raise ValueError('Update SourceIO: this version is too old for the Kinora add-on')
     try:
         from . import writer
@@ -57,6 +57,14 @@ def _linked_materials(api, output, resolve):
     return {id(row): row for row in rows}.values()
 
 
+def _vertex_group_names(api, output, resolve):
+    """The vertex groups that the nodes linked to the output pick, in order, each once."""
+    if 'Vertex groups' not in output.inputs:
+        return ()
+    rows = api.many_inputs(output, 'Vertex groups', resolve, KinoraVertexGroups)
+    return tuple(dict.fromkeys(name for row in rows for name in row.names))
+
+
 def export_materials(api, output):
     """Replace the materials of a model that is already exported, and leave its model and rig files alone."""
     writer = _open_writer(api)
@@ -78,7 +86,8 @@ def export_materials(api, output):
     return path, tuple(sorted(skipped, key=str.casefold))
 
 
-def export_model(api, output, scene, *, overwrite=False, replace_rig=False):
+def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warnings=None):
+    """Exports the model; the problems that do not stop it are added to the list `warnings`."""
     writer = _open_writer(api)
     models_folder.cache_clear()
     path = destination(output.model_path)
@@ -103,7 +112,8 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False):
     with TemporaryDirectory(prefix='.kinora-export-', dir=staging_parent) as folder:
         stage = Path(folder)
         materials = Materials(api, linked_materials, parent, writer, stage, source)
-        payload, skeleton = encode_model(api, source, identity, path.stem, unit_scale(scene), materials)
+        payload, skeleton = encode_model(api, source, identity, path.stem, unit_scale(scene), materials,
+                                         _vertex_group_names(api, output, resolve), warnings)
         rig = None if source.sfm_rig is None else encode_rig(api, source.sfm_rig, skeleton, identity, payload['attachments'])
         staged_model = stage / path.name
         payload['fingerprint'] = _fingerprint(writer, payload)

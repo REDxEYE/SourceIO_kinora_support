@@ -4,13 +4,14 @@ from uuid import uuid4
 
 import bpy
 import numpy as np
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, PointerProperty, StringProperty
-from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+                       PointerProperty, StringProperty)
+from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator, PropertyGroup
 
 from .bake import BAKE_MAPS, NUMBERS, constant, is_driven, is_used, parameters, principled
 from .library import SUFFIX, destination, models_folder, shorten
 from .materials import EYE_MAPS, MAPS, KinoraMaterial
-from .model import unit_scale
+from .model import KinoraVertexGroups, unit_scale
 
 
 _TREE_ID = 'sourceio.model_definition'
@@ -47,6 +48,18 @@ class SourceIOKinoraMaterialSocket(NodeSocket):
     @classmethod
     def draw_color_simple(cls):
         return (0.56, 0.42, 0.92, 1)
+
+
+class SourceIOKinoraVertexGroupsSocket(NodeSocket):
+    bl_idname = 'SourceIOKinoraVertexGroupsSocket'
+    bl_label = 'Kinora vertex groups'
+
+    def draw(self, context, layout, node, text):
+        layout.label(text=text)
+
+    @classmethod
+    def draw_color_simple(cls):
+        return (0.35, 0.75, 0.45, 1)
 
 
 class _MaterialNode(_ModelTreeNode):
@@ -339,6 +352,34 @@ class SourceIOKinoraSkinFamilyNode(_ModelTreeNode, Node):
         return api.SkinFamilyRecipe(tuple(recipe.material.name for recipe in recipes))
 
 
+class SourceIOKinoraVertexGroup(PropertyGroup):
+    name: StringProperty(name='Vertex group')
+    use: BoolProperty(name='Export', description='Write this vertex group into the model')
+    found: BoolProperty(options={'HIDDEN'}, description='The last refresh found the group on a mesh of the model')
+
+
+class SourceIOKinoraVertexGroupsNode(_ModelTreeNode, Node):
+    bl_idname = 'SourceIOKinoraVertexGroupsNode'
+    bl_label = 'Kinora Vertex Groups'
+    bl_description = 'Picks the vertex groups of the meshes that are written into the model, with their weights'
+    groups: CollectionProperty(type=SourceIOKinoraVertexGroup)
+
+    def init(self, context):
+        self.width = 250
+        self.outputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups')
+
+    def draw_buttons(self, context, layout):
+        layout.operator('sourceio_kinora.refresh_vertex_groups', icon='FILE_REFRESH').node = self.name
+        if not self.groups:
+            layout.label(text='Refresh lists the groups of the model meshes')
+        column = layout.column(align=True)
+        for item in self.groups:
+            column.prop(item, 'use', text=item.name, icon='NONE' if item.found else 'ERROR')
+
+    def recipe(self, resolve):
+        return KinoraVertexGroups(tuple(item.name for item in self.groups if item.use))
+
+
 class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
     bl_idname = 'SourceIOKinoraModelOutputNode'
     bl_label = 'Kinora model output'
@@ -356,15 +397,18 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
         for name, socket, multi in _host().MODEL_INPUT_SOCKETS:
             self.inputs.new(socket, name, use_multi_input=multi)
         self.inputs.new(SourceIOKinoraMaterialSocket.bl_idname, 'Materials', use_multi_input=True)
+        self.inputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups', use_multi_input=True)
 
     def merge_kind_sockets(self):
         """Give a node saved before an input existed that input. SourceIO calls it by this name on each update of
-        the tree; Materials is the last input that init adds."""
+        the tree; Materials is the last input of SourceIO that init adds, and Vertex groups the last of all."""
         api = _host()
         if 'Materials' in self.inputs and api is not None:
             for name, socket, multi in api.MODEL_INPUT_SOCKETS:
                 if name not in self.inputs:
                     self.inputs.new(socket, name, use_multi_input=multi)
+            if 'Vertex groups' not in self.inputs:
+                self.inputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups', use_multi_input=True)
 
     def copy(self, source):
         self.model_id = f'kinora:{uuid4()}'
@@ -394,6 +438,58 @@ def _target(context, name):
         return None
     node = tree.nodes.get(name) if name else tree.nodes.active
     return node if node is not None and node.bl_idname == SourceIOKinoraModelOutputNode.bl_idname else None
+
+
+def _model_outputs(node):
+    """The Kinora model outputs that the outputs of `node` lead to, through reroutes."""
+    found, todo, seen = [], [node], set()
+    while todo:
+        for socket in todo.pop().outputs:
+            for link in socket.links:
+                target = link.to_node
+                if target.bl_idname == SourceIOKinoraModelOutputNode.bl_idname:
+                    found.append(target)
+                elif target.bl_idname == 'NodeReroute' and target.name not in seen:
+                    seen.add(target.name)
+                    todo.append(target)
+    return found
+
+
+class SOURCEIO_KINORA_OT_refresh_vertex_groups(Operator):
+    bl_idname = 'sourceio_kinora.refresh_vertex_groups'
+    bl_label = 'Refresh Vertex Groups'
+    bl_description = 'List the vertex groups of the meshes of the model that this node is linked to'
+    bl_options = {'INTERNAL', 'UNDO'}
+    node: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        tree = getattr(context.space_data, 'edit_tree', None)
+        node = None if tree is None else tree.nodes.get(self.node)
+        api = _host()
+        if node is None or node.bl_idname != SourceIOKinoraVertexGroupsNode.bl_idname or api is None:
+            self.report({'ERROR'}, 'Enable compatible SourceIO and select a Kinora Vertex Groups node')
+            return {'CANCELLED'}
+        outputs = _model_outputs(node)
+        if not outputs:
+            self.report({'ERROR'}, 'Link this node to the Vertex groups input of a Kinora model output first')
+            return {'CANCELLED'}
+        try:
+            resolve = api.GraphResolver()
+            sources = [geom.source for output in outputs for geom in api.collect_model(output, resolve).geometries]
+        except (api.GraphBuildError, ValueError, TypeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        objects = {obj for source in sources
+                   for obj in (source.all_objects if isinstance(source, bpy.types.Collection) else (source,))
+                   if obj.type == 'MESH'}
+        found = sorted({group.name for obj in objects for group in obj.vertex_groups}, key=lambda n: (n.casefold(), n))
+        picked = {item.name for item in node.groups if item.use}
+        node.groups.clear()
+        # A picked group that no mesh has any more stays, marked, so that the export can warn about it.
+        for name in (*found, *sorted(picked - set(found))):
+            item = node.groups.add()
+            item.name, item.use, item.found = name, name in picked, name in found
+        return {'FINISHED'}
 
 
 class SOURCEIO_KINORA_OT_browse_model(Operator):
@@ -475,13 +571,16 @@ class SOURCEIO_KINORA_OT_export_model(Operator):
         if api is None or output is None:
             self.report({'ERROR'}, 'Enable compatible SourceIO and select a valid Kinora model output')
             return {'CANCELLED'}
+        warnings = []
         try:
             path, unresolved = export_model(api, output, context.scene, overwrite=self.overwrite,
-                                            replace_rig=self.replace_rig)
+                                            replace_rig=self.replace_rig, warnings=warnings)
         except (api.GraphBuildError, OSError, ValueError, TypeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         message = f'Exported {path}'
+        if warnings:
+            self.report({'WARNING'}, '; '.join(warnings))
         if unresolved:
             self.report({'WARNING'}, f'{message}; no Kinora material file for {", ".join(unresolved)}')
         else:
@@ -525,7 +624,7 @@ class SOURCEIO_KINORA_OT_export_materials(Operator):
 
 
 _NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraBakedMaterialNode, SourceIOKinoraPbrMaterialNode,
-          SourceIOKinoraEyeMaterialNode, SourceIOKinoraSkinFamilyNode)
+          SourceIOKinoraEyeMaterialNode, SourceIOKinoraSkinFamilyNode, SourceIOKinoraVertexGroupsNode)
 
 class SOURCEIO_KINORA_MT_add(Menu):
     bl_idname = 'SOURCEIO_KINORA_MT_add'
@@ -538,7 +637,8 @@ class SOURCEIO_KINORA_MT_add(Menu):
             op.use_transform = True
 
 
-_CLASSES = (SourceIOKinoraMaterialSocket, *_NODES, SOURCEIO_KINORA_OT_browse_model,
+_CLASSES = (SourceIOKinoraMaterialSocket, SourceIOKinoraVertexGroupsSocket, SourceIOKinoraVertexGroup, *_NODES,
+            SOURCEIO_KINORA_OT_refresh_vertex_groups, SOURCEIO_KINORA_OT_browse_model,
             SOURCEIO_KINORA_OT_export_model, SOURCEIO_KINORA_OT_export_materials, SOURCEIO_KINORA_MT_add)
 
 

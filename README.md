@@ -41,6 +41,7 @@ The add-on finds your Kinora library by itself. Exporting again writes only what
 | Skeleton (one armature per model) | :heavy_check_mark: |
 | Bodygroups and skin families | :heavy_check_mark: |
 | Attachments | :heavy_check_mark: |
+| Vertex groups, picked with a Kinora Vertex Groups node | :heavy_check_mark: |
 | Shape keys, flex controllers and flex rules | :heavy_check_mark: |
 | PBR materials with textures | :heavy_check_mark: |
 | Blender materials (Principled BSDF), baked | :heavy_check_mark: With subsurface, coat, sheen, glass and thin film |

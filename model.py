@@ -1,5 +1,7 @@
+from dataclasses import dataclass
 from math import radians, tan
 
+import bpy
 import numpy as np
 from mathutils import Euler, Matrix
 
@@ -7,6 +9,12 @@ from .flex import Face
 
 
 BASIS = np.array(((0, -1, 0), (1, 0, 0), (0, 0, 1)), dtype=np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class KinoraVertexGroups:
+    """What a Kinora Vertex Groups node gives: the names of the vertex groups to export."""
+    names: tuple
 
 
 def unit_scale(scene):
@@ -234,7 +242,65 @@ def _mark_eyes(entries, groups, meshes, run_materials, shaders):
             raise ValueError(f'{name!r} is an eye material, but no Eyeball node of its Model entry uses it')
 
 
-def encode_model(api, source, identity, name, scale, materials):
+def _group_weights(mesh, names):
+    """The weight of each source vertex of a captured mesh in the vertex groups of its object that `names` has.
+
+    Read as the capture reads them, from the evaluated mesh, so that the vertices are the same."""
+    obj = bpy.data.objects.get(mesh.name)
+    if obj is None:
+        raise ValueError(f'{mesh.name}: the object is gone, so its vertex groups cannot be read')
+    wanted = {group.index: group.name for group in obj.vertex_groups if group.name in names}
+    if not wanted:
+        return {}
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    blender_mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    try:
+        if len(blender_mesh.vertices) != len(mesh.positions):
+            raise ValueError(f'{mesh.name}: its vertices changed since the capture; export again')
+        result = {name: np.zeros(len(mesh.positions), dtype=np.float32) for name in wanted.values()}
+        for i, vertex in enumerate(blender_mesh.vertices):
+            for item in vertex.groups:
+                if item.group in wanted:
+                    result[wanted[item.group]][i] = item.weight
+        return result
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _pick_weights(picked, mesh, ids, offset, names):
+    """Adds to `picked` the exported vertices of `mesh` that have weight in a group of `names`. `ids` is the source
+    vertex of each exported vertex, and `offset` the place of the first of them in the model."""
+    for group, per_vertex in _group_weights(mesh, names).items():
+        found = per_vertex[ids]
+        kept = np.flatnonzero(found > 0)
+        if not len(kept):
+            continue
+        lists = picked.setdefault(group, ([], []))
+        lists[0].append(kept + offset)
+        lists[1].append(found[kept])
+
+
+def _vertex_groups(picked, names, warnings):
+    """The `vertex_groups` of the payload: the groups of `names` that a mesh has, with the vertices of weight above 0."""
+    groups = []
+    for name in names:
+        if name not in picked:
+            if warnings is not None:
+                warnings.append(f'Vertex group {name!r} has no weight on any mesh of the model; it is not exported')
+            continue
+        vertices, weights = picked[name]
+        groups.append(dict(name=name, vertices=np.concatenate(vertices).astype(np.uint32),
+                           weights=np.clip(np.concatenate(weights), 0, 1).astype(np.float32)))
+    return groups
+
+
+def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None):
+    """`vertex_group_names`: the vertex groups of the meshes to write into the model; `warnings` gets the problems
+    that do not stop the export."""
+    if len({group.casefold() for group in vertex_group_names}) != len(vertex_group_names):
+        raise ValueError('Kinora vertex group names must not differ only by case')
+    picked = {}
     part_choices = [(entry.name, (entry.geometry,)) for entry in source.models]
     part_choices.extend((group.name, group.entries) for group in source.bodygroups)
     owners = {}
@@ -248,11 +314,12 @@ def encode_model(api, source, identity, name, scale, materials):
                                  f'{first!r} and {part!r}')
     captures = {}
     rig = None
+    keep_bones = api.used_bones(source)
     for geom in source.geometries:
         _check_geometry(geom)
         key = geom.source, geom.rig, geom.stereo_balance_groups
         if key not in captures:
-            captures[key] = api.capture_geometry(geom, include_shapes=True)
+            captures[key] = api.capture_geometry(geom, include_shapes=True, keep_bones=keep_bones)
         capture = captures[key]
         if capture.rig is not None:
             if rig is not None and rig != capture.rig:
@@ -305,6 +372,8 @@ def encode_model(api, source, identity, name, scale, materials):
                 return np.asarray(kept + vertex_offset, dtype=np.uint32), sources, moved, turned
 
             face.add_mesh(geom.key, flexed, deltas)
+            if vertex_group_names:
+                _pick_weights(picked, mesh, ids, vertex_offset, vertex_group_names)
             positions.append(p)
             normals.append(n)
             uvs.append(u)
@@ -357,6 +426,8 @@ def encode_model(api, source, identity, name, scale, materials):
                    attachments=attachments)
     if eyeballs:
         payload['eyeballs'] = eyeballs
+    if groups := _vertex_groups(picked, vertex_group_names, warnings):
+        payload['vertex_groups'] = groups
     if (flexes := face.payload()) is not None:
         payload['face'] = flexes
     return payload, skeleton
