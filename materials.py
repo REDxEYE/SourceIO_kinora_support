@@ -1,8 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from filecmp import cmp
 from hashlib import file_digest, sha256
 from pathlib import Path
-from uuid import UUID
+from shutil import copyfile
+from uuid import UUID, uuid5
 
 import bpy
 import numpy as np
@@ -40,10 +41,12 @@ class KinoraMaterial:
 
 
 class Materials:
-    def __init__(self, api, recipes, parent, writer, stage, source=None):
-        """``source``: the linked parts of the model, for the materials that are baked."""
+    def __init__(self, api, recipes, parent, writer, stage, source=None, imported=None):
+        """``source``: the linked parts of the model, for the materials that are baked. ``imported``: the digest of each
+        texture that came from a file of Kinora to that file and its fingerprint."""
         self.api = api
         self.baker = Baker(source)
+        self.imported = imported or {}
         self.bakes = None
         self.parent = parent
         self.writer = writer
@@ -52,6 +55,9 @@ class Materials:
         self.artifacts = []
         self.unresolved = set()
         self.bindings = {}
+        self.whole = {}  # Material key of a split material: its resource ID.
+        self.origins = {}  # Record of a tile: the name of the whole material and the tile.
+        self.udims = {}  # Material key: the tiles that it is split into, and the name for each.
         self.lookup = {}
         self.slots_by_key = {}
         self.shaders = {}  # Record: the shader of its linked material.
@@ -68,10 +74,21 @@ class Materials:
             ids.add(row.resource_id)
             material = row.material
             key = api.material_key(material)
-            if key in self.bindings:
+            if key in self.bindings or key in self.udims:
                 raise ValueError(f'Multiple Kinora material nodes for {material.name!r}')
-            self.bindings[key] = row
             self.lookup.setdefault(material.name.casefold(), []).append(key)
+            udims = self.baker.udims(material) if any(isinstance(value, BakedMap) for *_, value in row.textures) else ()
+            if not udims:
+                self.bindings[key] = row
+                continue
+            # Kinora has no UDIMs: each tile gets a material of its own.
+            self.whole[key] = row.resource_id
+            self.udims[key] = {udim: f'{material.name}_{udim}' for udim in udims}
+            for udim in udims:
+                self.bindings[key, udim] = replace(
+                    row, resource_id=uuid5(UUID(row.resource_id), str(udim)).hex,
+                    textures=tuple((field, role, value.on(udim) if isinstance(value, BakedMap) else value)
+                                   for field, role, value in row.textures))
         # The first of the maps that share a texture, by ID, names it: computed pixels have no source node, and an
         # image node of an old file gets its ID only at the export, which a file that is not saved forgets.
         for row in sorted(self.bindings.values(), key=lambda row: row.resource_id):
@@ -98,12 +115,21 @@ class Materials:
             return
         staged = self.stage / relative
         staged.parent.mkdir(exist_ok=True)
-        self.writer.write_texture(staged, dict(role=value.role, fingerprint=fingerprint,
-                                               source=self._computed(self.bakes.pixels(value), value.role)))
+        if found := self.baker.image(value):
+            image, channel, _ = found
+            pixels = self.api.texture_pixels(self.api.ImageSourceRecipe(image))
+            if channel is not None:
+                pixels = (pixels[..., :3] @ np.float32((0.2126, 0.7152, 0.0722)) if channel == 'grey'
+                          else pixels[..., channel])
+            source = self._computed(pixels, value.role)
+        else:
+            source = self._computed(self.bakes.pixels(value), value.role)
+        self.writer.write_texture(staged, dict(role=value.role, fingerprint=fingerprint, source=source))
         self.artifacts.append(relative)
 
-    def _stage_texture(self, stem, role, source, axes):
-        # The file tells what it was made from, so that an unchanged texture is not compressed again.
+    @staticmethod
+    def _digest(role, source, axes):
+        """What a texture is made from."""
         digest = sha256(repr((role, axes, sorted((name, item) for name, item in source.items()
                                                  if name not in {'pixels', 'path'}))).encode())
         if source['kind'] == 'png':
@@ -111,8 +137,32 @@ class Materials:
                 digest.update(file_digest(stream, 'sha256').digest())
         else:
             digest.update(np.ascontiguousarray(source['pixels']).ravel())
-        fingerprint = f'{self.writer.__version__}:{digest.hexdigest()}'
+        return digest.hexdigest()
+
+    def texture_digest(self, value, role):
+        value, axes = self._unwrap(value, role)
+        return self._digest(role, self._source(value, role), axes)
+
+    def _keep_imported(self, relative, digest):
+        """Use the file that an unchanged texture was imported from: to compress it again would make it worse."""
+        path, fingerprint = self.imported.get(digest, (None, None))
+        if path is None or not Path(path).is_file() or self.writer.texture_fingerprint(path) != fingerprint:
+            return False
+        target = self.parent / relative
+        if not target.is_file() or not cmp(path, target, shallow=False):
+            staged = self.stage / relative
+            staged.parent.mkdir(exist_ok=True)
+            copyfile(path, staged)
+            self.artifacts.append(relative)
+        return True
+
+    def _stage_texture(self, stem, role, source, axes):
+        # The file tells what it was made from, so that an unchanged texture is not compressed again.
+        digest = self._digest(role, source, axes)
+        fingerprint = f'{self.writer.__version__}:{digest}'
         relative = Path('textures', stem + '.ktx2')
+        if self._keep_imported(relative, digest):
+            return
         if self.writer.texture_fingerprint(self.parent / relative) == fingerprint:
             return
         payload = dict(role=_WRITER_ROLES.get(role, role), source=source, fingerprint=fingerprint)
@@ -161,49 +211,63 @@ class Materials:
             return stem
         if isinstance(value, BakedMap):
             self._stage_baked(stem, value)
-            self.textures.add(stem)
-            return stem
+        else:
+            self._stage_texture(stem, role, self._source(value, role), axes)
+        self.textures.add(stem)
+        return stem
+
+    def _source(self, value, role):
+        """The picture of a linked texture, as the writer takes it."""
         plain = isinstance(value, (self.api.ImageSourceRecipe, self.api.ExternalTextureSourceRecipe))
         if plain and role in _WRITER_ROLES:
-            source = self._computed(self.api.texture_pixels(value), role)
-        elif role == 'channel' or not plain:
-            source = self._computed(value, role)
-        elif isinstance(value, self.api.ExternalTextureSourceRecipe):
+            return self._computed(self.api.texture_pixels(value), role)
+        if role == 'channel' or not plain:
+            return self._computed(value, role)
+        if isinstance(value, self.api.ExternalTextureSourceRecipe):
             path = Path(bpy.path.abspath(value.path)).resolve(strict=True)
             if path.suffix.lower() != '.png' or not path.is_file():
                 raise ValueError(f'{path}: external Kinora textures must be PNG files')
-            source = dict(kind='png', path=path)
-        else:
-            image = value.image
-            if image.source not in {'FILE', 'GENERATED'} or image.type not in {'IMAGE', 'UV_TEST'}:
-                raise ValueError(f'{image.name}: expected an ordinary 2D Blender image')
-            pixels = self.api.image_pixels(image)
-            height, width = pixels.shape[:2]
-            colorspace = image.colorspace_settings
-            if role == 'color' and not (colorspace.is_data or colorspace.name in {'sRGB', 'Linear', 'Linear Rec.709'}):
-                raise ValueError(f'{image.name}: export a PNG or use sRGB or Linear Rec.709 for color maps')
-            if role != 'color' and image.is_float and colorspace.name == 'sRGB':
-                raise ValueError(f'{image.name}: use Non-Color for float data and normal maps')
-            if image.alpha_mode == 'NONE':
-                pixels[..., 3] = 1
-            source = dict(kind='rgba', width=width, height=height, pixels=pixels, dtype='f32', rows='bottom_up',
-                          color_space='srgb' if role == 'color' and not image.is_float and colorspace.name == 'sRGB'
-                          else 'linear', alpha='premultiplied' if image.alpha_mode == 'PREMUL' else 'straight')
-        self._stage_texture(stem, role, source, axes)
-        self.textures.add(stem)
-        return stem
+            return dict(kind='png', path=path)
+        image = value.image
+        if image.source not in {'FILE', 'GENERATED'} or image.type not in {'IMAGE', 'UV_TEST'}:
+            raise ValueError(f'{image.name}: expected an ordinary 2D Blender image')
+        pixels = self.api.image_pixels(image)
+        height, width = pixels.shape[:2]
+        colorspace = image.colorspace_settings
+        if role == 'color' and not (colorspace.is_data or colorspace.name in {'sRGB', 'Linear', 'Linear Rec.709'}):
+            raise ValueError(f'{image.name}: export a PNG or use sRGB or Linear Rec.709 for color maps')
+        if role != 'color' and image.is_float and colorspace.name == 'sRGB':
+            raise ValueError(f'{image.name}: use Non-Color for float data and normal maps')
+        if image.alpha_mode == 'NONE':
+            pixels[..., 3] = 1
+        return dict(kind='rgba', width=width, height=height, pixels=pixels, dtype='f32', rows='bottom_up',
+                    color_space='srgb' if role == 'color' and not image.is_float and colorspace.name == 'sRGB'
+                    else 'linear', alpha='premultiplied' if image.alpha_mode == 'PREMUL' else 'straight')
+
+    def split_names(self):
+        """The resource ID of each material that is split by its tiles: the name and the resource ID of each part."""
+        result = {}
+        for key, names in self.udims.items():
+            result[self.whole[key]] = [(name, self.bindings[key, udim].resource_id) for udim, name in names.items()]
+        return result
+
+    def _name(self, key):
+        if isinstance(key, tuple) and key[0] in self.udims:
+            return self.udims[key[0]][key[1]]
+        return self.bindings[key].material.name
 
     def update_exported(self):
         """Stage the materials that the exported model has. Returns the names of the others."""
         skipped = []
         for key, row in self.bindings.items():
             if (self.parent / 'materials' / f'mat_{UUID(row.resource_id).hex}.kmat2').is_file():
-                self.slot(row.material.name, key)
+                self.slot(self._name(key), key)
             else:
-                skipped.append(row.material.name)
+                skipped.append(self._name(key))
         return skipped
 
-    def slot(self, name, key=None):
+    def slot(self, name, key=None, udim=None):
+        """The record of a material: by its key, or by its name with the tile of the faces for one with UDIMs."""
         if name is None:
             identity = None
         elif key is not None:
@@ -213,6 +277,11 @@ class Materials:
             if len(linked) > 1:
                 raise ValueError(f'Skin material name {name!r} is ambiguous across Blender libraries')
             identity = linked[0] if linked else name.casefold()
+            if identity in self.udims:
+                if udim not in self.udims[identity]:
+                    raise ValueError(f'{name}: this skin has no UDIM tile {udim or 1001} for the faces that it is put on')
+                identity = identity, udim
+                name = self._name(identity)
         if identity in self.slots_by_key:
             return self.slots_by_key[identity]
         record = dict(name=name or 'Unassigned')
@@ -227,6 +296,8 @@ class Materials:
                                      if isinstance(value, BakedMap)]) as self.bakes:
                 for field, role, source in recipe.textures:
                     params[field if recipe.shader else field + '_map'] = dict(file=self._texture(source, role))
+                    if field == 'normal' and isinstance(source, BakedMap) and (found := self.baker.image(source)):
+                        params['normal_strength'] = found[2]
             stem = self._stage_material(base, payload)
             # The studio lists and watches only the materials of slots with a path.
             record.update(file=stem, path=payload['path'], requires_tangents=bool(
@@ -244,6 +315,8 @@ class Materials:
             else:
                 record.update(file=stem, requires_tangents=needs_tangents)
         index = len(self.records)
+        if recipe is not None and isinstance(identity, tuple) and identity[0] in self.udims:
+            self.origins[index] = recipe.material.name, identity[1]
         self.records.append(record)
         self.slots_by_key[identity] = index
         return index
@@ -255,25 +328,24 @@ class Materials:
         keys = [name.casefold() for name in families[0].materials]
         if len(set(keys)) != len(keys):
             raise ValueError('The default skin family contains duplicate names')
-        slot_by_name = {}
+        # A material with UDIMs has a slot for each tile.
+        places = {}
         for number, record in enumerate(base):
-            name = self.records[record]['name'].casefold()
-            if name in keys and name in slot_by_name:
+            name, udim = self.origins.get(record, (self.records[record]['name'], None))
+            own = places.setdefault(name.casefold(), {})
+            if name.casefold() in keys and udim in own:
                 raise ValueError(f'Skin base material {name!r} matches multiple mesh slots')
-            if name in slot_by_name:
-                slot_by_name[name] = None
-            else:
-                slot_by_name[name] = number
-        if missing := set(keys) - slot_by_name.keys():
+            own[udim] = None if udim in own else number
+        if missing := set(keys) - places.keys():
             raise ValueError(f'Skin family names unused base slots: {", ".join(sorted(missing))}')
         skins = []
         for family in families:
             row = base.copy()
             for key, replacement in zip(keys, family.materials):
-                folded = replacement.casefold()
-                existing = slot_by_name.get(folded)
-                if existing is None and folded in slot_by_name:
-                    raise ValueError(f'Skin replacement {replacement!r} matches multiple mesh slots')
-                row[slot_by_name[key]] = base[existing] if existing is not None else self.slot(replacement)
+                there = places.get(replacement.casefold(), {})
+                for udim, number in places[key].items():
+                    if udim in there and there[udim] is None:
+                        raise ValueError(f'Skin replacement {replacement!r} matches multiple mesh slots')
+                    row[number] = base[there[udim]] if udim in there else self.slot(replacement, udim=udim)
             skins.append(row)
         return skins

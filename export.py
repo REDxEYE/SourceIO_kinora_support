@@ -1,5 +1,6 @@
 from filecmp import cmp
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ import numpy as np
 from .library import destination, ensure_root, models_folder
 from .materials import KinoraMaterial, Materials
 from .model import KinoraVertexGroups, encode_model, unit_scale
+from .recipe import encode_recipe
 from .rig import check_kept_rig, encode_rig, preserve_legacy_operator_ids
 
 
@@ -49,6 +51,10 @@ def _fingerprint(writer, payload):
     return f'{writer.__version__}:{digest.hexdigest()}'
 
 
+def _imported_textures(output):
+    return json.loads(output.imported_textures) if output.imported_textures else {}
+
+
 def _linked_materials(api, output, resolve):
     rows = list(api.many_inputs(output, 'Materials', resolve, KinoraMaterial))
     for node in resolve.upstream(output):
@@ -84,7 +90,8 @@ def export_materials(api, output):
         raise ValueError('Link a Kinora material to the output first')
     with TemporaryDirectory(prefix='.kinora-export-', dir=path.parent) as folder:
         stage = Path(folder)
-        materials = Materials(api, rows, path.parent, writer, stage, api.collect_model(output, resolve))
+        materials = Materials(api, rows, path.parent, writer, stage, api.collect_model(output, resolve),
+                              _imported_textures(output))
         skipped = materials.update_exported()
         if len(skipped) == len(rows):
             raise ValueError('The exported model does not use these materials yet; export the whole model once')
@@ -118,9 +125,13 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
     staging_parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.kinora-export-', dir=staging_parent) as folder:
         stage = Path(folder)
-        materials = Materials(api, linked_materials, parent, writer, stage, source)
-        payload, skeleton = encode_model(api, source, identity, path.stem, unit_scale(scene), materials,
-                                         _vertex_group_names(api, output, resolve), warnings)
+        materials = Materials(api, linked_materials, parent, writer, stage, source, _imported_textures(output))
+        layout = []
+        scale = unit_scale(scene) * output.export_scale
+        payload, skeleton = encode_model(api, source, identity, path.stem, scale, materials,
+                                         _vertex_group_names(api, output, resolve), warnings, layout)
+        payload['recipe'] = encode_recipe(output, source, scale, layout, skeleton.rig,
+                                          materials.split_names())
         if keep_rig:
             check_kept_rig(writer.inspect_rig(rig_path), identity,
                            {bone['name'].casefold() for bone in payload['bones']})

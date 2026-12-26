@@ -3,7 +3,7 @@
 
 # SourceIO Kinora Support
 
-A Blender add-on that exports models to Kinora. It adds Kinora nodes to the **SourceIO Model Definition** node tree of [SourceIO](https://github.com/REDxEYE/SourceIO), so one graph can export the same model to Source 1 and to Kinora.
+A Blender add-on that exports models to Kinora, and imports them back. It adds Kinora nodes to the **SourceIO Model Definition** node tree of [SourceIO](https://github.com/REDxEYE/SourceIO), so one graph can export the same model to Source 1 and to Kinora.
 
 Node reference -> [WIKI](https://github.com/REDxEYE/SourceIO_kinora_support/wiki/Nodes)
 
@@ -32,6 +32,10 @@ It also works as a legacy add-on: put the folder `SourceIO_kinora_support` into 
 6. In Kinora, use **Rescan Library**.
 
 The add-on finds your Kinora library by itself. Exporting again writes only what changed, and **Export Materials Only** updates the look without touching the mesh.
+
+# Import
+
+**File > Import > Kinora Model (.kmodel2)** brings a model back with its armature, shape keys, materials and the node tree that it was exported with. Modifiers come back applied, and baked materials as finished textures. See [the wiki](https://github.com/REDxEYE/SourceIO_kinora_support/wiki/Import).
 
 # What is exported
 

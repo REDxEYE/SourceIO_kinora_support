@@ -1,9 +1,10 @@
 """The Principled BSDF of a Blender material as numbers and baked textures for Kinora's PBR shader."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import file_digest, sha256
 from pathlib import Path
+import re
 
 import bpy
 import numpy as np
@@ -64,6 +65,31 @@ class BakedMap:
     label: str
     role: str
     size: int
+    udim: int | None = None  # The only tile to bake, or None for a texture that repeats.
+    udim_sizes: dict | None = None  # The sizes of the tiles that have one of their own.
+    fixed: bool = False  # The size was picked for this map, so an image is not used at its own.
+
+    def on(self, udim):
+        return replace(self, udim=udim, size=(self.udim_sizes or {}).get(udim, self.size))
+
+
+def image_udims(tree):
+    """The tiles of the UDIM images of a material."""
+    found = set()
+    for node in tree.nodes:
+        if node.bl_idname == 'ShaderNodeGroup' and node.node_tree is not None:
+            found |= image_udims(node.node_tree)
+        elif node.bl_idname == 'ShaderNodeTexImage' and node.image is not None and node.image.source == 'TILED':
+            found.update(tile.number for tile in node.image.tiles)
+    return found
+
+
+def udims_of(corners):
+    """The UDIM tile of each face, from the UVs of its middle."""
+    u, v = np.floor(corners).astype(int).T
+    if (u < 0).any() or (u > 9).any() or (v < 0).any():
+        raise ValueError('a face lies outside of the UDIM tiles')
+    return 1001 + u + 10 * v
 
 
 def _origin(socket):
@@ -226,6 +252,10 @@ class _Digest:
         elif image.packed_files:
             for packed in image.packed_files:
                 self.hash.update(packed.packed_file.data)
+        elif image.source == 'TILED':
+            for file in sorted(path.parent.glob(re.sub('<UDIM>|<UVTILE>', '*', path.name))):
+                with file.open('rb') as stream:
+                    self.hash.update(file_digest(stream, 'sha256').digest())
         elif path.is_file():
             with path.open('rb') as stream:
                 self.hash.update(file_digest(stream, 'sha256').digest())
@@ -259,6 +289,102 @@ class _Digest:
                 self.struct(modifier)
                 if modifier.type == 'NODES' and not hasattr(modifier, 'properties'):  # Blender before 5.2
                     self.add([(key, str(value)) for key, value in modifier.items()])
+
+
+# Nodes that give each texel from the same texel of their inputs.
+_TEXEL_NODES = {'ShaderNode' + name for name in (
+    'HueSaturation', 'ValToRGB', 'Mix', 'MixRGB', 'Invert', 'Gamma', 'BrightContrast', 'RGBCurve', 'Math', 'VectorMath',
+    'MapRange', 'Clamp', 'SeparateColor', 'CombineColor', 'SeparateXYZ', 'CombineXYZ', 'RGBToBW', 'Value', 'RGB')}
+_CHANNELS = {'Red': 0, 'Green': 1, 'Blue': 2}
+
+
+def _plain_uvs(socket, layer):
+    """Whether an image is laid on the UVs `layer` of the mesh, without a transform."""
+    output = _origin(socket)
+    if output is None:
+        return not socket.is_linked
+    node = output.node
+    if node.bl_idname == 'ShaderNodeMapping':
+        return (all(not socket.is_linked and tuple(socket.default_value) == ((1, 1, 1) if socket.name == 'Scale' else (0, 0, 0))
+                    for socket in node.inputs if socket.enabled and socket.name != 'Vector')
+                and node.vector_type in {'POINT', 'TEXTURE'} and node.inputs['Vector'].is_linked
+                and _plain_uvs(node.inputs['Vector'], layer))
+    if node.bl_idname == 'ShaderNodeUVMap':
+        return not node.from_instancer and node.uv_map in {'', layer}
+    return node.bl_idname == 'ShaderNodeTexCoord' and output.name == 'UV' and not node.from_instancer
+
+
+def _plain_image(node, layer):
+    return (node.bl_idname == 'ShaderNodeTexImage' and node.image is not None
+            and node.image.source in {'FILE', 'GENERATED'} and node.projection == 'FLAT' and node.extension == 'REPEAT'
+            and _plain_uvs(node.inputs['Vector'], layer))
+
+
+def _by_texel(output, layer):
+    """Whether an output depends on nothing but repeating images on the UVs, so that any mesh gives the same picture."""
+    todo, seen = [output.node], set()
+    while todo:
+        node = todo.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.bl_idname == 'ShaderNodeTexImage':
+            if not _plain_image(node, layer):
+                return False
+            continue
+        if node.bl_idname == 'ShaderNodeNormalMap':
+            if node.space != 'TANGENT' or node.uv_map not in {'', layer}:
+                return False
+        elif node.bl_idname not in _TEXEL_NODES:
+            return False  # A node group too: shortcut, look into it when materials with plain groups need it.
+        todo.extend(source.node for socket in node.inputs if socket.enabled and (source := _origin(socket)) is not None)
+    return True
+
+
+def image_of(shader, label, role, layer=''):
+    """The image that alone gives an input, as (image, channel or None, normal strength), or None. The channel is a
+    number or 'grey'."""
+    output, strength = _origin(shader.inputs[label]) if label in shader.inputs else None, 1.0
+    if output is None or label == 'Thin Film Thickness' or (
+            label == 'Emission Color' and constant(shader.inputs['Emission Strength']) is None):
+        return None
+    if role == 'normal':
+        node = output.node
+        if node.bl_idname != 'ShaderNodeNormalMap' or node.space != 'TANGENT' or node.uv_map not in {'', layer}:
+            return None
+        strength = constant(node.inputs['Strength'])
+        output = _origin(node.inputs['Color'])
+        if output is None or strength is None or label != 'Normal' and strength != 1:
+            return None
+    channel = 'grey' if role == 'channel' else None
+    if role == 'channel' and output.node.bl_idname == 'ShaderNodeSeparateColor' and output.node.mode == 'RGB':
+        channel, output = _CHANNELS[output.name], _origin(output.node.inputs[0])
+    if output is None or not _plain_image(output.node, layer):
+        return None
+    image = output.node.image
+    if output.name == 'Alpha':
+        if channel != 'grey':
+            return None
+        channel = 3
+    # Other pictures need the color management of Blender, have a wider range, or do not fit the compression.
+    space = image.colorspace_settings
+    if image.is_float and image.file_format not in {'PNG', 'TIFF'} or min(image.size) < 4 or any(side % 4 or side > 8192 for side in image.size) or not (
+            channel == 3 or (space.name == 'sRGB' if role == 'color' else space.is_data)):
+        return None
+    return image, channel, strength
+
+
+def _middles(mesh):
+    """The mean UV and the material index of each face."""
+    coords = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers.active.data.foreach_get('uv', coords)
+    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_total', sizes)
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_start', starts)
+    indices = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('material_index', indices)
+    return np.add.reduceat(coords.reshape(-1, 2).astype(np.float64), starts) / sizes[:, None], indices
 
 
 def _fill(pixels):
@@ -300,8 +426,10 @@ class Baker:
     def _objects(self, material):
         objects = {}
         for geometry in self.source.geometries if self.source is not None else ():
-            item = geometry.source
-            for obj in item.all_objects if isinstance(item, bpy.types.Collection) else (item,):
+            source = geometry.source
+            objects_in_source = (source.all_objects if isinstance(source, bpy.types.Collection)
+                                 else source if isinstance(source, tuple) else (source,))
+            for obj in objects_in_source:
                 if obj.type in {'MESH', 'CURVE'}:
                     objects[obj.name_full] = obj
         # A material of another skin is on no mesh: it is baked on the faces of the one that it takes the place of.
@@ -322,8 +450,42 @@ class Baker:
             raise ValueError(f'{material.name}: no exported mesh uses this material, so it cannot be baked')
         return found
 
+    def _layer(self, material):
+        """The name of the UV map that both the export and the shaders use on all of the meshes, or None."""
+        names = set()
+        for obj, _ in self._objects(material):
+            layers = getattr(obj.data, 'uv_layers', None)
+            if not layers or not layers.active.active_render:
+                return None
+            names.add(layers.active.name)
+        return names.pop() if len(names) == 1 else None
+
+    def image(self, item):
+        """The image to use as it is in the place of a map, as `image_of` gives it, or None."""
+        layer = None if item.fixed or item.udim else self._layer(item.material)
+        return None if layer is None else image_of(principled(item.material), item.label, item.role, layer)
+
+    def flat(self, item):
+        """The UV map if a map can be baked on a square, where no faces that share texels overwrite each other."""
+        layer = None if item.udim or item.label == 'Occlusion' else self._layer(item.material)
+        if layer is None:
+            return None
+        shader = principled(item.material)
+        labels = (item.label, 'Emission Strength') if item.label == 'Emission Color' else (item.label,)
+        outputs = [output for label in labels if (output := _origin(shader.inputs[label])) is not None]
+        return layer if all(_by_texel(output, layer) for output in outputs) else None
+
     def digest(self, item):
         """What the pixels of a map depend on."""
+        if found := self.image(item):
+            digest = _Digest()
+            digest.image(found[0])
+            return f'image {digest.hash.hexdigest()} {item.role} {found[1]}'
+        if self.flat(item):
+            digest = _Digest()
+            digest.add(_VERSION, bpy.app.version)
+            digest.tree(item.material.node_tree)
+            return f'flat {digest.hash.hexdigest()} {item.label} {item.size}'
         if item.material not in self._digests:
             digest = _Digest()
             digest.add(_VERSION, bpy.app.version)
@@ -332,7 +494,31 @@ class Baker:
                 digest.add(sorted(slots))
                 digest.object(obj)
             self._digests[item.material] = digest.hash.hexdigest()
-        return f'{self._digests[item.material]} {item.label} {item.size}'
+        return f'{self._digests[item.material]} {item.label} {item.size}' + (f' {item.udim}' if item.udim else '')
+
+    def udims(self, material):
+        """The tiles that the faces of a material with UDIM images lie on, if they are more than one."""
+        if material.node_tree is None or not image_udims(material.node_tree):
+            return ()
+        try:
+            objects = self._objects(material)
+        except ValueError:
+            return ()  # It is on no mesh, and is not baked unless something asks for it.
+        found = set()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for obj, slots in objects:
+            evaluated = obj.evaluated_get(depsgraph)
+            mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+            try:
+                if mesh.uv_layers.active is not None and len(mesh.polygons):
+                    middles, indices = _middles(mesh)
+                    own = np.isin(np.minimum(indices, max(len(obj.material_slots) - 1, 0)), list(slots))
+                    found.update(udims_of(middles[own]).tolist())
+            except ValueError as exc:
+                raise ValueError(f'{material.name} on {obj.name}: {exc}') from None
+            finally:
+                evaluated.to_mesh_clear()
+        return tuple(sorted(found)) if len(found) > 1 else ()
 
     @contextmanager
     def session(self, maps):
@@ -354,6 +540,7 @@ class _Session:
         self.material = None
         self.blank = None
         self.objects = []
+        self.planes = []
         self.data = []
 
     def pixels(self, item):
@@ -361,12 +548,20 @@ class _Session:
         if item not in self.results:
             if self.scene is None:
                 self._prepare(item.material)
+            flat = self.baker.flat(item)
+            if flat and not self.planes:
+                self._add_plane(flat)
+            elif not flat and not self.objects:
+                for obj, slots in self.baker._objects(item.material):
+                    self._add(obj, slots, item.udim)
+            objects = self.planes if flat else self.objects
             batch = [item]
             if item.role == 'channel' and item.label != 'Occlusion':  # Three grey maps fit into one bake.
                 batch += [other for other in self.maps if other is not item and other.role == 'channel'
                           and other.label != 'Occlusion' and other.size == item.size
-                          and other not in self.results][:2]
-            baked = self._bake(batch)
+                          and other not in self.results and not self.baker.image(other)
+                          and self.baker.flat(other) == flat][:2]
+            baked = self._bake(batch, objects)
             if item.role == 'channel':
                 for channel, other in enumerate(batch):
                     self.results[other] = baked[..., channel] / (_FILM if other.label == 'Thin Film Thickness' else 1)
@@ -395,8 +590,18 @@ class _Session:
         node = self.blank.node_tree.nodes.new('ShaderNodeTexImage')
         node.image = picture
         self.blank.node_tree.nodes.active = node
-        for obj, slots in self.baker._objects(material):
-            self._add(obj, slots)
+
+    def _add_plane(self, layer):
+        mesh = bpy.data.meshes.new('Kinora bake')
+        self.data.append((bpy.data.meshes, mesh))
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+        coords = np.array([0, 0, 1, 0, 1, 1, 0, 1], dtype=np.float32)
+        mesh.uv_layers.new(name=layer).data.foreach_set('uv', coords)
+        mesh.materials.append(self.material)
+        plane = bpy.data.objects.new('Kinora bake', mesh)
+        self.data.append((bpy.data.objects, plane))
+        self.scene.collection.objects.link(plane)
+        self.planes.append((plane, layer, coords, [(0, 0)]))
 
     def _separate_alpha(self, tree):
         """Blender multiplies the color of an image by its alpha unless the Alpha output is in use, which it no longer
@@ -430,7 +635,7 @@ class _Session:
         self.data.append((bpy.data.images, copy))
         return copy
 
-    def _add(self, obj, slots):
+    def _add(self, obj, slots, udim):
         clone = obj.copy()
         self.data.append((bpy.data.objects, clone))
         for modifier in clone.modifiers:
@@ -452,6 +657,9 @@ class _Session:
         mesh.materials.clear()
         for i in range(max(len(obj.material_slots), 1)):
             mesh.materials.append(self.material if i in slots else self.blank)
+        if udim is not None:  # The faces on other tiles still cast their shade.
+            indices[udims_of(_middles(mesh)[0]) != udim] = len(mesh.materials)
+            mesh.materials.append(self.blank)
         mesh.polygons.foreach_set('material_index', indices)
         coords = np.empty(len(mesh.loops) * 2, dtype=np.float32)
         layer.data.foreach_get('uv', coords)
@@ -467,7 +675,7 @@ class _Session:
         self.data.append((bpy.data.objects, baked))
         baked.matrix_world = obj.matrix_world
         self.scene.collection.objects.link(baked)
-        tiles = _tiles(corners)
+        tiles = _tiles(corners) if udim is None else [((udim - 1001) % 10, (udim - 1001) // 10)]
         target = layer.name
         if tiles != [(0, 0)]:
             # The shader keeps reading the real UVs; only the place on the picture is moved.
@@ -479,7 +687,7 @@ class _Session:
             mesh.uv_layers[render].active_render = True
         self.objects.append((baked, target, coords, tiles))
 
-    def _bake(self, batch):
+    def _bake(self, batch, objects):
         size = batch[0].size
         label = batch[0].label
         tree = self.material.node_tree
@@ -528,11 +736,13 @@ class _Session:
             # An odd number, as samples of a normal that are turned round would cancel the others out. A texel of a
             # small texture covers more of the source images.
             self.scene.cycles.samples = 32 if kind == 'AO' else 17 if size <= 2048 else 5
-            for obj, target_uv, coords, tiles in self.objects:
+            for row in (*self.planes, *self.objects):  # The square casts no shade on the mesh.
+                row[0].hide_render = all(row is not other for other in objects)
+            for obj, target_uv, coords, tiles in objects:
                 for tile in tiles:
                     layer = obj.data.uv_layers[target_uv]
                     obj.data.uv_layers.active = layer
-                    if len(tiles) > 1:
+                    if tiles != [(0, 0)]:
                         layer.data.foreach_set('uv', (coords.reshape(-1, 2) - tile).astype(np.float32).ravel())
                         obj.data.update()
                     with bpy.context.temp_override(scene=self.scene, view_layer=self.scene.view_layers[0], object=obj,

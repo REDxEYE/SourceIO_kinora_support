@@ -1,11 +1,13 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import radians, tan
 
 import bpy
 import numpy as np
 from mathutils import Euler, Matrix
 
+from .bake import udims_of
 from .flex import Face
+from .recipe import mesh_record, pack
 
 
 BASIS = np.array(((0, -1, 0), (1, 0, 0), (0, 0, 1)), dtype=np.float64)
@@ -109,6 +111,10 @@ def _mesh_streams(mesh, world, scale, needs_tangents):
         # A triangle without area on the texture may have no direction there: any will do.
         directions = np.where(np.linalg.norm(directions, axis=-1, keepdims=True) > 1e-6, directions, across)
         signs = mesh.tangents[..., 3] * (1 if det < 0 else -1)
+        missing = signs == 0
+        if np.any(missing[needs_tangents]):
+            raise ValueError(f'{mesh.name}: a normal-mapped material requires an active UV layer and tangents')
+        signs[missing] = 1
     tangents = np.empty((*vertex_ids.shape, 4), dtype=np.float32)
     tangents[..., :3] = _normalized(directions, mesh.name)
     tangents[..., 3] = signs
@@ -240,9 +246,28 @@ class Skeleton:
         return result
 
 
-def _check_geometry(geometry):
-    if geometry.auto_merge or geometry.vertex_animations:
-        raise ValueError(f'{geometry.key}: collection merge and vertex animation are not supported')
+def _split_udims(mesh, materials):
+    """The mesh with a material of its own for each UDIM tile of a material that is baked by its tiles."""
+    names, keys = list(mesh.materials[:-1]), list(mesh.material_keys[:-1])
+    count = len(names)
+    slots = mesh.faces['material'].copy()
+    for i in np.unique(slots):
+        tiles = materials.udims.get(mesh.material_keys[i])
+        if tiles is None:
+            continue
+        faces = np.flatnonzero(mesh.faces['material'] == i)
+        found = udims_of(mesh.faces['uvs'][faces].astype(np.float64).mean(axis=1))
+        for udim in np.unique(found).tolist():
+            slots[faces[found == udim]] = len(names)
+            names.append(tiles[udim])
+            keys.append((mesh.material_keys[i], udim))
+    if len(names) == count:
+        return mesh
+    slots[mesh.faces['material'] == count] = len(names)  # The last one is for faces without a material.
+    faces = mesh.faces.copy()
+    faces['material'] = slots
+    faces.setflags(write=False)
+    return replace(mesh, faces=faces, materials=(*names, None), material_keys=(*keys, None))
 
 
 def _mark_eyes(entries, groups, meshes, run_materials, shaders):
@@ -304,6 +329,47 @@ def _pick_weights(picked, mesh, ids, offset, names):
         lists[1].append(found[kept])
 
 
+def _mesh_records(layout, originals, ids, offset, blocks, geometry, morphs, entry, merged_mesh):
+    """Describe each input object using its vertices and slices of the exported material runs."""
+    balance_groups = dict(geometry.stereo_balance_groups)
+    vertex_start = face_start = 0
+    for original in originals:
+        vertex_end = vertex_start + len(original.positions)
+        face_end = face_start + len(original.faces)
+        begin, end = np.searchsorted(ids, (vertex_start, vertex_end))
+        local_ids = ids[begin:end] - vertex_start
+        local_blocks, slices = [], []
+        for run, faces in blocks:
+            lo, hi = np.searchsorted(faces, (face_start, face_end))
+            if lo == hi:
+                continue
+            local_faces = faces[lo:hi] - face_start
+            slots = original.faces['material'][local_faces]
+            starts = np.r_[0, np.flatnonzero(slots[1:] != slots[:-1]) + 1, len(slots)]
+            for start, stop in zip(starts[:-1], starts[1:]):
+                local_blocks.append((slots[start], local_faces[start:stop]))
+                slices.append((run, int(lo + start)))
+        record = mesh_record(original, int(offset + begin), local_ids, local_blocks, geometry.key)
+        record['index_runs'] = slices
+        shape_names = {shape.name for shape in original.shapes}
+        target = original if isinstance(geometry.source, tuple) else merged_mesh
+        record['shapes'] = [row for row in _shape_sources(target, morphs, entry) if row[2] in shape_names]
+        if balance := balance_groups.get(original.name):
+            record['groups'] = {name: pack(weights[np.unique(local_ids)])
+                                for name, weights in _group_weights(original, {balance}).items()}
+        layout.append(record)
+        vertex_start, face_start = vertex_end, face_end
+
+
+def _shape_sources(mesh, morphs, entry):
+    """For each shape of the model: its name, its morph or None, and the shape key, the side and the factor that a flex
+    rule made it with."""
+    rules = entry.flex_rule_set.rules if entry is not None and entry.flex_rule_set else ()
+    made = {rule.shape_name: rule for rule in rules if rule.source_shape and rule.object_name == mesh.name}
+    return [(name, morph, made[name].source_shape, made[name].side, made[name].delta_scale) if name in made
+            else (name, morph, name, '', 1.0) for name, morph in morphs]
+
+
 def _vertex_groups(picked, names, warnings):
     """The `vertex_groups` of the payload: the groups of `names` that a mesh has, with the vertices of weight above 0."""
     groups = []
@@ -318,9 +384,9 @@ def _vertex_groups(picked, names, warnings):
     return groups
 
 
-def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None):
+def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None, layout=None):
     """`vertex_group_names`: the vertex groups of the meshes to write into the model; `warnings` gets the problems
-    that do not stop the export."""
+    that do not stop the export; `layout` gets the records of the meshes for the recipe of the file."""
     if len({group.casefold() for group in vertex_group_names}) != len(vertex_group_names):
         raise ValueError('Kinora vertex group names must not differ only by case')
     picked = {}
@@ -335,25 +401,41 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
             if first != part:
                 raise ValueError(f'{geometry.key}: geometry is shared by independently visible parts '
                                  f'{first!r} and {part!r}')
-    captures = {}
+    raw_cache, originals, captures, shaped = {}, {}, {}, {}
+    original_entries = {entry.geometry.key: entry for entry in (*source.flex_entries, *source.models)}
+    entries = original_entries.copy()
     rig = None
     keep_bones = api.used_bones(source)
     for geom in source.geometries:
-        _check_geometry(geom)
+        if geom.vertex_animations:
+            raise ValueError(f'{geom.key}: vertex animation is not supported')
         key = geom.source, geom.rig, geom.stereo_balance_groups
-        if key not in captures:
-            captures[key] = api.capture_geometry(geom, include_shapes=True, keep_bones=keep_bones)
-        capture = captures[key]
+        if key not in raw_cache:
+            raw_cache[key] = api.capture_geometry(geom, include_shapes=True, keep_bones=keep_bones)
+        capture = raw_cache[key]
+        originals[geom.key] = capture.meshes
         if capture.rig is not None:
             if rig is not None and rig != capture.rig:
                 raise ValueError('Kinora models use one exported armature')
             rig = capture.rig
-    entries = {entry.geometry.key: entry for entry in (*source.flex_entries, *source.models)}
-    shaped = {}
-    for geom in source.geometries:
-        rule_set = entries[geom.key].flex_rule_set if geom.key in entries else None
-        capture = captures[geom.source, geom.rig, geom.stereo_balance_groups]
-        shaped[geom.key] = api.derive_rule_shapes(capture, rule_set.rules) if rule_set else capture
+        entry = entries.get(geom.key)
+        rules = entry.flex_rule_set if entry else None
+        flexed = None
+        if geom.auto_merge:
+            if not hasattr(api, 'merge_geometry'):
+                raise ValueError(f'{geom.key}: update SourceIO to export merged geometry')
+            if entry and entry.flex_controller_source:
+                raise ValueError(f'{geom.key}: Merge Geometry requires flex nodes instead of an advanced flex Text')
+            if isinstance(geom.source, tuple) and rules:
+                # A rule on one input must not change another input's identically named shape.
+                flexed = api.merge_geometry(api.derive_rule_shapes(capture, rules.rules), geom.basename)
+            capture = api.merge_geometry(capture, geom.basename)
+            if entry:
+                entries[geom.key] = entry = api.merged_entry(entry, capture.meshes[0].name)
+                rules = entry.flex_rule_set
+        captures[geom.key] = capture
+        shaped[geom.key] = flexed if flexed is not None else (
+            api.derive_rule_shapes(capture, rules.rules) if rules else capture)
     advanced, errors = api.advanced_flex(source)
     if errors:
         raise ValueError('; '.join(f'Advanced flex Text {text!r}: {error}' for text, error in errors.items()))
@@ -368,6 +450,8 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
     meshes, slots, groups = [], {}, {}
     run_materials = []
     mesh_slots = {}
+    captures = {key: replace(capture, meshes=tuple(_split_udims(mesh, materials) for mesh in capture.meshes))
+                for key, capture in captures.items()} if materials.udims else captures
     for capture in captures.values():
         for mesh in capture.meshes:
             used = {}
@@ -381,22 +465,31 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
                      if materials.records[material].get('requires_tangents')}
     first = vertex_offset = 0
     for geom in source.geometries:
-        capture = captures[geom.source, geom.rig, geom.stereo_balance_groups]
+        capture = captures[geom.key]
         runs = []
-        for mesh, flexed in zip(capture.meshes, shaped[geom.key].meshes, strict=True):
+        for i, (mesh, flexed) in enumerate(zip(capture.meshes, shaped[geom.key].meshes, strict=True)):
+            parts = originals[geom.key] if geom.auto_merge else (originals[geom.key][i],)
             face_slots = mesh.faces['material']
             slot_data = mesh_slots[mesh]
             mapped = np.isin(face_slots, [i for i, slot in slot_data.items() if slot in normal_mapped])
             world = skeleton.from_world @ mesh.matrix_world
             ids, corners, triangles, p, n, u, t = _mesh_streams(mesh, world, scale, mapped)
 
+            morphs = []
+
             def deltas(shape):
                 kept, sources, moved, turned = _shape_deltas(mesh, shape, world, scale, ids, corners, n)
+                morphs.append((shape.name, len(face.morphs) if len(kept) else None))
                 return np.asarray(kept + vertex_offset, dtype=np.uint32), sources, moved, turned
 
             face.add_mesh(geom.key, flexed, deltas)
             if vertex_group_names:
-                _pick_weights(picked, mesh, ids, vertex_offset, vertex_group_names)
+                start = begin = 0
+                for part in parts:
+                    end = np.searchsorted(ids, start + len(part.positions))
+                    _pick_weights(picked, part, ids[begin:end] - start, vertex_offset + begin, vertex_group_names)
+                    start += len(part.positions)
+                    begin = end
             positions.append(p)
             normals.append(n)
             uvs.append(u)
@@ -404,13 +497,23 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
             if rig is not None:
                 rigid = mesh.parent_bone if mesh.parent == rig.name and mesh.parent_type == 'BONE' else None
                 skins.append(_skin(mesh, ids, skeleton, rigid))
+            blocks = []
             for i, slot in slot_data.items():
-                block = np.asarray(triangles[face_slots == i].ravel() + vertex_offset, dtype=np.uint32)
+                faces = np.flatnonzero(face_slots == i)
+                block = np.asarray(triangles[faces].ravel() + vertex_offset, dtype=np.uint32)
+                blocks.append((len(meshes), faces))
                 indices.append(block)
                 runs.append(len(meshes))
                 run_materials.append((mesh.materials[i] or '', base_records[slot]))
                 meshes.append(dict(first=first, count=len(block), slot=slot))
                 first += len(block)
+            if layout is not None:
+                record_parts = (mesh,) if not geom.auto_merge else parts
+                if geom.auto_merge and materials.udims:
+                    record_parts = tuple(_split_udims(part, materials) for part in parts)
+                recipe_entries = original_entries if isinstance(geom.source, tuple) else entries
+                _mesh_records(layout, record_parts, ids, vertex_offset, blocks, geom,
+                              morphs, recipe_entries.get(geom.key), mesh)
             vertex_offset += len(ids)
         groups[geom.key] = runs
     if not indices:

@@ -1,4 +1,6 @@
+from dataclasses import replace
 from importlib import import_module
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -6,9 +8,11 @@ import bpy
 import numpy as np
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
-from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator, PropertyGroup, UIList
+from bpy.types import (Material, Menu, Node, NodeSocket, NODE_MT_add, Operator, PropertyGroup, TOPBAR_MT_file_import,
+                       UIList)
+from bpy_extras.io_utils import ImportHelper
 
-from .bake import BAKE_MAPS, NUMBERS, constant, is_driven, is_used, parameters, principled
+from .bake import BAKE_MAPS, NUMBERS, constant, image_of, image_udims, is_driven, is_used, parameters, principled
 from .library import SUFFIX, destination, models_folder, shorten
 from .materials import EYE_MAPS, MAPS, KinoraMaterial
 from .model import KinoraVertexGroups, unit_scale
@@ -20,6 +24,10 @@ _SPLIT_NODE = 'SourceIOTextureSplitChannelsNode'
 # Input: its value without a link.
 _CHANNEL_DEFAULTS = {'Metallic': 0.0, 'Roughness': 0.5, 'Occlusion': 1.0, 'Alpha': 1.0,
                      'Transmission': 0.0, 'Thickness (m)': 0.0}
+
+
+# Maps that the node has an input for only when an imported material uses them.
+EXTRA_MAPS = tuple(row for row in BAKE_MAPS if row[1] not in {field for _, field, _ in MAPS})
 
 
 def _host():
@@ -108,6 +116,7 @@ class SourceIOKinoraPbrMaterialNode(_MaterialNode, Node):
                                                       ('blend', 'Blend', '')))
     alpha_cutoff: FloatProperty(name='Alpha cutoff', default=0.5, min=0, max=1)
     double_sided: BoolProperty(name='Double sided', default=True)
+    extra: StringProperty(options={'HIDDEN'}, description='The numbers of an imported material that have no field here')
 
     def init(self, context):
         self.width = 250
@@ -181,11 +190,16 @@ class SourceIOKinoraPbrMaterialNode(_MaterialNode, Node):
             if self.inputs[socket].is_linked:
                 for prop in props:
                     layout.prop(self, prop)
+        for name, value in (json.loads(self.extra) if self.extra else {}).items():
+            if not name.endswith('_range'):
+                shown = value if isinstance(value, str) else ' '.join(f'{number:g}' for number in np.ravel(value))
+                layout.label(text=f'{name.replace("_", " ").capitalize()}: {shown}')
 
     def recipe(self, resolve):
         if self.material is None:
             raise ValueError(f'{self.name}: select a Blender material to bind this PBR recipe')
-        params = {name: getattr(self, name) for name in (
+        params = json.loads(self.extra) if self.extra else {}
+        params |= {name: getattr(self, name) for name in (
             'normal_strength', 'normal_convention', 'occlusion_strength', 'emission_strength',
             'alpha_mode', 'alpha_cutoff', 'double_sided')}
         for name in ('base_color', 'emission_color', 'metallic_range', 'roughness_range', 'alpha_range'):
@@ -216,9 +230,13 @@ class SourceIOKinoraPbrMaterialNode(_MaterialNode, Node):
                     params[field] = value
                 elif value != 1:  # Kinora has no number for it, only a map.
                     textures.append((field, role, np.full((4, 4), value, dtype=np.float32)))
+        for label, field, role in EXTRA_MAPS:
+            if label in self.inputs and self.inputs[label].is_linked:
+                textures.append((field, role, resolve(self.inputs[label])))
         return self._recipe(params, textures)
 
 
+_UDIMS = range(1001, 1101)
 _SIZES = tuple((str(size), str(size), '') for size in (256, 512, 1024, 2048, 4096, 8192))
 
 
@@ -243,7 +261,10 @@ class SourceIOKinoraBakedMaterialNode(_MaterialNode, Node):
                                                          description=f'Bake {label} into a texture')
                             for label, field, _ in BAKE_MAPS})
     __annotations__.update({f'size_{field}': EnumProperty(name=f'{label} resolution', default='NODE', items=(
-        ('NODE', 'Default', 'Resolution of the node'), *_SIZES)) for label, field, _ in BAKE_MAPS})
+        ('NODE', 'Default', 'Resolution of the UDIM tile or of the node'), *_SIZES)) for label, field, _ in BAKE_MAPS})
+    __annotations__.update({f'udim_{udim}': EnumProperty(
+        name=f'Tile {udim}', default='NODE', items=(('NODE', 'Default', 'Resolution of the node'), *_SIZES),
+        description='Resolution of this UDIM tile, for the maps that have none of their own') for udim in _UDIMS})
 
     def init(self, context):
         self.width = 280
@@ -260,11 +281,18 @@ class SourceIOKinoraBakedMaterialNode(_MaterialNode, Node):
         except ValueError as exc:
             layout.label(text=str(exc), icon='ERROR')
             return
+        if len(udims := sorted(image_udims(self.material.node_tree))) > 1:
+            layout.label(text='UDIMs: a material for each tile', icon='INFO')
+            column = layout.column(align=True)
+            for udim in udims:
+                if udim in _UDIMS:
+                    column.prop(self, f'udim_{udim}', text=str(udim))
         column = layout.column(align=True)
-        for label, field, _ in BAKE_MAPS:
+        for label, field, role in BAKE_MAPS:
             if is_driven(shader, label):
                 row = column.row(align=True)
-                row.prop(self, f'use_{field}')
+                as_is = getattr(self, f'size_{field}') == 'NODE' and image_of(shader, label, role)
+                row.prop(self, f'use_{field}', text=f'{label} (as is)' if as_is else label)
                 size = row.row(align=True)
                 size.active = getattr(self, f'use_{field}')
                 size.prop(self, f'size_{field}', text='')
@@ -287,7 +315,12 @@ class SourceIOKinoraBakedMaterialNode(_MaterialNode, Node):
         sizes = {field: int(self.resolution if getattr(self, f'size_{field}') == 'NODE'
                             else getattr(self, f'size_{field}'))
                  for _, field, _ in BAKE_MAPS if getattr(self, f'use_{field}')}
-        params, maps = parameters(self.material, sizes, unit_scale(bpy.context.scene) * 0.0254)
+        scale = next((output.export_scale for output in _model_outputs(self)), 1)
+        params, maps = parameters(self.material, sizes, unit_scale(bpy.context.scene) * scale * 0.0254)
+        tiles = {udim: int(size) for udim in _UDIMS if (size := getattr(self, f'udim_{udim}')) != 'NODE'}
+        maps = [(field, role, replace(item, udim_sizes=tiles) if getattr(self, f'size_{field}') == 'NODE'
+                 else replace(item, fixed=True))
+                for field, role, item in maps]
         if params['alpha_mode'] == 'mask':
             params['alpha_cutoff'] = self.alpha_cutoff
         shader = principled(self.material)
@@ -467,8 +500,11 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
             (SourceIOKinoraSkinFamilyNode.bl_idname, 'Materials', 'Skin family'),
     }
     model_id: StringProperty(options={'HIDDEN'})
+    imported_textures: StringProperty(options={'HIDDEN'})
     model_path: StringProperty(name='Model', description='A name such as "lamp" or "props/lamp" in your Kinora '
                                                          'library, or the full path of a .kmodel2 file')
+    export_scale: FloatProperty(name='Scale', default=1, min=0.0001, soft_min=0.01, soft_max=100, precision=3,
+                                description='Size of the model in Kinora; 1 is its size in Blender')
 
     def init(self, context):
         self.width = 300
@@ -512,6 +548,7 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
             library = models.parent.parent
             layout.label(text=str(path.relative_to(library) if path.is_relative_to(library) else path),
                          icon='ASSET_MANAGER' if path.is_relative_to(library) else 'FILE')
+        layout.prop(self, 'export_scale')
         layout.operator('sourceio_kinora.export_model', icon='EXPORT').output_node = self.name
         layout.operator('sourceio_kinora.export_materials', icon='MATERIAL').output_node = self.name
         layout.label(text='Close model trees before disabling SourceIO', icon='INFO')
@@ -526,7 +563,7 @@ def _target(context, name):
 
 
 def _model_outputs(node):
-    """The Kinora model outputs that the outputs of `node` lead to, through reroutes."""
+    """The Kinora model outputs that the outputs of `node` lead to, through reroutes and skin families."""
     found, todo, seen = [], [node], set()
     while todo:
         for socket in todo.pop().outputs:
@@ -534,7 +571,7 @@ def _model_outputs(node):
                 target = link.to_node
                 if target.bl_idname == SourceIOKinoraModelOutputNode.bl_idname:
                     found.append(target)
-                elif target.bl_idname == 'NodeReroute' and target.name not in seen:
+                elif target.bl_idname in {'NodeReroute', SourceIOKinoraSkinFamilyNode.bl_idname} and target.name not in seen:
                     seen.add(target.name)
                     todo.append(target)
     return found
@@ -653,6 +690,39 @@ class SOURCEIO_KINORA_OT_export_model(Operator):
         return {'FINISHED'}
 
 
+class SOURCEIO_KINORA_OT_import_model(Operator, ImportHelper):
+    bl_idname = 'sourceio_kinora.import_model'
+    bl_label = 'Import Kinora Model'
+    bl_description = 'Import a .kmodel2 with its materials, and build its export node tree again'
+    bl_options = {'REGISTER', 'UNDO'}
+    filename_ext = SUFFIX
+    filter_glob: StringProperty(default='*' + SUFFIX, options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        models_folder.cache_clear()
+        if not self.filepath and models_folder().is_dir():
+            self.filepath = bpy.path.native_pathsep(f'{models_folder()}/')
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        from .importer import import_model
+
+        api = _host()
+        if api is None:
+            self.report({'ERROR'}, 'Enable compatible SourceIO to import Kinora models')
+            return {'CANCELLED'}
+        warnings = []
+        try:
+            tree = import_model(api, Path(self.filepath), context, warnings)
+        except (OSError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        for warning in warnings:
+            self.report({'WARNING'}, warning)
+        self.report({'INFO'}, f'Imported {self.filepath}; its node tree is {tree.name!r}')
+        return {'FINISHED'}
+
+
 class SOURCEIO_KINORA_OT_export_materials(Operator):
     bl_idname = 'sourceio_kinora.export_materials'
     bl_label = 'Export Materials Only'
@@ -705,7 +775,8 @@ class SOURCEIO_KINORA_MT_add(Menu):
 
 _CLASSES = (SourceIOKinoraMaterialSocket, SourceIOKinoraVertexGroupsSocket, SourceIOKinoraVertexGroup, *_NODES,
             SOURCEIO_KINORA_UL_vertex_groups, SOURCEIO_KINORA_OT_remove_vertex_group, SOURCEIO_KINORA_OT_browse_model,
-            SOURCEIO_KINORA_OT_export_model, SOURCEIO_KINORA_OT_export_materials, SOURCEIO_KINORA_MT_add)
+            SOURCEIO_KINORA_OT_export_model, SOURCEIO_KINORA_OT_export_materials, SOURCEIO_KINORA_OT_import_model,
+            SOURCEIO_KINORA_MT_add)
 
 
 def _draw_add_menu(menu, context):
@@ -715,13 +786,19 @@ def _draw_add_menu(menu, context):
         menu.layout.menu(SOURCEIO_KINORA_MT_add.bl_idname)
 
 
+def _draw_import_menu(menu, context):
+    menu.layout.operator(SOURCEIO_KINORA_OT_import_model.bl_idname, text='Kinora Model (.kmodel2)')
+
+
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     NODE_MT_add.append(_draw_add_menu)
+    TOPBAR_MT_file_import.append(_draw_import_menu)
 
 
 def unregister():
+    TOPBAR_MT_file_import.remove(_draw_import_menu)
     NODE_MT_add.remove(_draw_add_menu)
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
