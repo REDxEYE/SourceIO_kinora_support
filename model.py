@@ -49,16 +49,42 @@ def _normalized(vectors, label):
 def _shape_deltas(mesh, shape, world, scale, vertices, corners, normals):
     """The exported vertices that a shape moves, their places in the source mesh, and the changes."""
     linear = BASIS @ world[:3, :3]
-    moved = ((np.asarray(shape.positions, dtype=np.float64) - mesh.positions)[vertices] @ linear.T) * scale
-    shaped = np.asarray(shape.normals, dtype=np.float64).reshape(-1, 3)[corners] @ np.linalg.inv(linear)
+    offsets = np.asarray(shape.positions, dtype=np.float32) - mesh.positions
+    shaped = np.asarray(shape.normals, dtype=np.float32).reshape(-1, 3)[corners]
+    # Most shapes move a small part of the mesh: leave the rest out before the expensive part.
+    changed = np.flatnonzero(offsets.any(axis=1)[vertices] |
+                             (shaped != mesh.faces['normals'].reshape(-1, 3)[corners]).any(axis=1))
+    vertices, normals = vertices[changed], normals[changed]
+    moved = (offsets[vertices].astype(np.float64) @ linear.T) * scale
+    shaped = shaped[changed].astype(np.float64) @ np.linalg.inv(linear)
     lengths = np.linalg.norm(shaped, axis=1, keepdims=True)
     # A shape may close a face to nothing, which leaves it without a normal.
     turned = np.where(lengths > 1e-10, shaped / np.where(lengths > 1e-10, lengths, 1), normals) - normals
     if not np.isfinite(moved).all() or not np.isfinite(turned).all():
         raise ValueError(f'{mesh.name}: shape key {shape.name!r} has invalid positions or normals')
     kept = np.flatnonzero((np.abs(moved).max(axis=1) > 1e-5) | (np.abs(turned).max(axis=1) > 1e-3))
-    return (kept, vertices[kept], np.ascontiguousarray(moved[kept], dtype=np.float32),
+    return (changed[kept], vertices[kept], np.ascontiguousarray(moved[kept], dtype=np.float32),
             np.ascontiguousarray(turned[kept], dtype=np.float32))
+
+
+def _skin(mesh, ids, skeleton, rigid):
+    """The bones and the normalized weights of each exported vertex; `ids` is the source vertex of each."""
+    used, places = np.unique(ids, return_inverse=True)
+    rows = [mesh.weights[i] or (((rigid, 1.0),) if rigid else ()) for i in used]
+    counts = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
+    if not counts.all():
+        raise ValueError(f'{mesh.name}: vertex {used[counts.argmin()]} has no weights for the exported armature')
+    bones = {bone: skeleton.index(bone) for bone in {bone for row in rows for bone, _ in row}}
+    filled = np.arange(counts.max()) < counts[:, None]
+    joints = np.zeros(filled.shape, dtype=np.int64)
+    weights = np.zeros(filled.shape)
+    joints[filled] = [bones[bone] for row in rows for bone, _ in row]
+    weights[filled] = [weight for row in rows for _, weight in row]
+    totals = weights.sum(axis=1)
+    bad = ~np.isfinite(weights).all(axis=1) | (weights < 0).any(axis=1) | (totals <= 0)
+    if bad.any():
+        raise ValueError(f'{mesh.name}: invalid skin weights at vertex {used[bad.argmax()]}')
+    return joints[places], (weights / totals[:, None])[places]
 
 
 def _mesh_streams(mesh, world, scale, needs_tangents):
@@ -71,20 +97,17 @@ def _mesh_streams(mesh, world, scale, needs_tangents):
     normals = _normalized(mesh.faces['normals'] @ np.linalg.inv(linear), mesh.name)
     uvs = mesh.faces['uvs'].copy()
     uvs[..., 1] = 1 - uvs[..., 1]
+    across = np.cross(np.eye(3)[np.abs(normals).argmin(axis=-1)], normals)
     if mesh.tangents is None:
         if needs_tangents.any():
             raise ValueError(f'{mesh.name}: a normal-mapped material requires an active UV layer and tangents')
-        axis = np.eye(3)[np.abs(normals).argmin(axis=-1)]
-        directions = np.cross(axis, normals)
+        directions = across
         signs = np.ones(normals.shape[:-1])
     else:
-        if needs_tangents.any():
-            mapped = uvs[needs_tangents]
-            first, second = mapped[:, 1] - mapped[:, 0], mapped[:, 2] - mapped[:, 0]
-            if np.any(first[:, 0] * second[:, 1] == first[:, 1] * second[:, 0]):
-                raise ValueError(f'{mesh.name}: a normal-mapped triangle has degenerate UVs')
         directions = mesh.tangents[..., :3] @ linear.T
         directions -= (directions * normals).sum(axis=-1, keepdims=True) * normals
+        # A triangle without area on the texture may have no direction there: any will do.
+        directions = np.where(np.linalg.norm(directions, axis=-1, keepdims=True) > 1e-6, directions, across)
         signs = mesh.tangents[..., 3] * (1 if det < 0 else -1)
     tangents = np.empty((*vertex_ids.shape, 4), dtype=np.float32)
     tangents[..., :3] = _normalized(directions, mesh.name)
@@ -341,7 +364,7 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
     if eyeballs:
         face.add_eye_controllers()
     positions, normals, uvs, tangents, indices = [], [], [], [], []
-    weights = []
+    skins = []
     meshes, slots, groups = [], {}, {}
     run_materials = []
     mesh_slots = {}
@@ -380,13 +403,7 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
             tangents.append(t)
             if rig is not None:
                 rigid = mesh.parent_bone if mesh.parent == rig.name and mesh.parent_type == 'BONE' else None
-                for i in ids:
-                    raw = mesh.weights[i]
-                    if not raw and rigid:
-                        raw = ((rigid, 1.0),)
-                    if not raw:
-                        raise ValueError(f'{mesh.name}: vertex {i} has no weights for the exported armature')
-                    weights.append(tuple((skeleton.index(bone), weight) for bone, weight in raw))
+                skins.append(_skin(mesh, ids, skeleton, rigid))
             for i, slot in slot_data.items():
                 block = np.asarray(triangles[face_slots == i].ravel() + vertex_offset, dtype=np.uint32)
                 indices.append(block)
@@ -407,19 +424,17 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
         parts.append(dict(name=group.name, options=options))
     vertices = dict(positions=np.concatenate(positions), normals=np.concatenate(normals),
                     uvs=np.concatenate(uvs), tangents=np.concatenate(tangents))
-    if weights:
-        width = max(map(len, weights))
+    if skins:
+        width = max(bones.shape[1] for bones, _ in skins)
         if width > 255 or len(skeleton.bones) > 65536:
             raise ValueError('Skin exceeds Kinora influence or bone-index limits')
-        joints = np.zeros((len(weights), width), dtype=np.uint16)
-        influences = np.zeros((len(weights), width), dtype=np.float32)
-        for i, row in enumerate(weights):
-            indices_row, values = zip(*row)
-            total = sum(values)
-            if total <= 0 or not np.isfinite(values).all() or min(values) < 0:
-                raise ValueError(f'Invalid skin weights at vertex {i}')
-            joints[i, :len(row)] = indices_row
-            influences[i, :len(row)] = np.asarray(values) / total
+        joints = np.zeros((vertex_offset, width), dtype=np.uint16)
+        influences = np.zeros((vertex_offset, width), dtype=np.float32)
+        start = 0
+        for bones, values in skins:
+            place = slice(start, start + len(bones)), slice(bones.shape[1])
+            joints[place], influences[place] = bones, values
+            start += len(bones)
         vertices.update(influences=width, joints=joints, weights=influences)
     payload = dict(id=identity, name=name, vertices=vertices, indices=np.concatenate(indices), meshes=meshes,
                    materials=materials.records, parts=parts, skins=rows, bones=skeleton.bones,

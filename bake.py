@@ -383,7 +383,7 @@ class _Session:
             self.scene.render.engine = 'CYCLES'
         except TypeError as exc:
             raise ValueError('Enable the Cycles Render Engine add-on to bake materials') from exc
-        self.scene.cycles.device = 'CPU'
+        self.scene.cycles.device = 'GPU'  # Cycles uses the CPU itself when the preferences enable no GPU.
         self.material = material.copy()
         self._separate_alpha(self.material.node_tree)
         # Faces of other materials bake into a picture of their own, which is thrown away.

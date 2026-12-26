@@ -46,7 +46,7 @@ The add-on finds your Kinora library by itself. Exporting again writes only what
 | PBR materials with textures | :heavy_check_mark: |
 | Blender materials (Principled BSDF), baked | :heavy_check_mark: With subsurface, coat, sheen, glass and thin film |
 | Helper, axis and aim bones | :heavy_check_mark: |
-| SFM rig, as an editable Kinora rig | :heavy_check_mark: No finger curl sliders or foot roll |
+| SFM rig, as an editable Kinora rig | :heavy_check_mark: With digitigrade legs. No finger curl sliders, and foot roll only on digitigrade legs |
 | Eyeballs that turn to look | :heavy_check_mark: Eyelids do not follow the look |
 | Jiggle bones | :x: |
 | Vertex animation | :x: |

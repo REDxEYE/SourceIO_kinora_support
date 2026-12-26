@@ -32,6 +32,18 @@ def _pole(start, middle, end):
     return middle + bend * (0.4 * reach / np.linalg.norm(bend))
 
 
+def _straightened(point, start, middle, end):
+    """A pole that is meant to be in the plane of its limb, put exactly there: Kinora turns the limb at rest toward a
+    pole that is off it. One that is more than 2 degrees off is left, as somebody wants it there."""
+    axis = (end - start) / max(np.linalg.norm(end - start), 1e-9)
+    normal = np.cross(axis, middle - start)
+    if np.linalg.norm(normal) < 1e-3 * np.linalg.norm(middle - start):
+        return point
+    normal /= np.linalg.norm(normal)
+    offset = (point - start) @ normal
+    return point - normal * offset if abs(offset) < 0.035 * ((point - start) @ np.cross(normal, axis)) else point
+
+
 def _operator_id(kind, node_id, role=''):
     if not node_id:
         raise ValueError('Rig recipe has no persistent node ID; use the matching SourceIO build')
@@ -67,15 +79,78 @@ def preserve_legacy_operator_ids(rig, existing):
     rig['revision'] = existing['revision']
 
 
-def encode_rig(api, source, skeleton, model_id, attachments):
+def check_kept_rig(rig, model_id, bones):
+    """Raise unless a rig file that stays as it is still fits the exported model."""
+    if rig['model_id'] != model_id:
+        raise ValueError('The existing rig belongs to another model; tick Replace existing rig')
+    missing = set()
+
+    def visit(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in {'bone', 'bones', 'follower', 'toe'}:
+                    names = item if isinstance(item, list) else [item]
+                    missing.update(name for name in names if name and name.casefold() not in bones)
+                else:
+                    visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit([rig['handles'], rig['operators']])
+    if missing:
+        raise ValueError(f'The existing rig uses bones that the model no longer has: {", ".join(sorted(missing))}; '
+                         'tick Replace existing rig')
+
+
+def _paw_foot(skeleton, vertices, pelvis, tarsus, toe):
+    """The frame of the handle of a paw at rest, at the ball of the foot, and the points on the ground that it rolls
+    and banks on, from the part of the mesh that its toes hold."""
+    bind = skeleton.bind
+    ball = bind[toe][:3, 3]
+    ahead = (ball - bind[tarsus][:3, 3]) * (1, 1, 0)
+    length = np.linalg.norm(ahead)
+    x = ahead / length if length > 1e-3 else np.array([1.0, 0, 0])
+    below = {toe}
+    for bone in skeleton.parents:  # Parents come first.
+        if skeleton.parents[bone] in below:
+            below.add(bone)
+    held = np.isin(vertices['joints'], [skeleton.index(bone) for bone in below]) * vertices['weights']
+    points = np.concatenate((vertices['positions'][held.sum(axis=1) >= 0.5], [bind[bone][:3, 3] for bone in below]))
+    y = np.cross((0, 0, 1), x)
+    frame = local_transform(np.column_stack((x, y, (0, 0, 1))), ball)
+    points = (points - ball) @ frame[:3, :3]
+    tip = float(points[:, 0].max())
+    if tip < 1e-2:
+        raise ValueError(f'Kinora Paw: nothing of the mesh lies ahead of the toe bone {toe!r}')
+    ground = float(points[:, 2].min())
+    # The sole: what is on the ground but for claws and folds that are a little higher.
+    sole = points[points[:, 2] <= ground + 0.2 * max(-ground, 0.1 * tip)]
+    sides = float(sole[:, 1].min()), float(sole[:, 1].max())
+    inner, outer = sides if (ball - bind[pelvis][:3, 3]) @ y >= 0 else reversed(sides)
+    return frame, dict(toe=None, pivot='ball', heel=(float(sole[:, 0].min()), 0.0, ground), ball=(0.0, 0.0, 0.0),
+                       tip=(tip, 0.0, ground), inner=(0.0, inner, ground), outer=(0.0, outer, ground),
+                       break_angle=30.0, roll=0.0, bank=0.0)
+
+
+def encode_rig(api, source, skeleton, model_id, attachments, paws=(), vertices=None):
+    """``paws``: the leg recipes that stand on their toes. ``vertices``: those of the model, for the feet of paws."""
     if not skeleton.bones:
         raise ValueError('SFM rig requires an exported armature')
     layout = api.resolve_rig(source, skeleton.parents)
     if layout.curls:
         raise ValueError('SFM rig: finger curl sliders have no equivalent Kinora operator')
     attach_names = {item['name'].casefold() for item in attachments}
+    toe_bones = {name: bone for name, bone, _, _ in layout.fk}
+    # Handle of the foot: the frame and the foot of a paw.
+    feet = {limb[2]: _paw_foot(skeleton, vertices, source.pelvis, limb[6], toe_bones[limb[7]])
+            for chain, limb in zip(source.chains, layout.limbs, strict=True) if any(chain is paw for paw in paws)}
+    # The paw itself turns the toe, so what hangs from the toe control of the leg hangs from the bone.
+    stand_in = {limb[7]: ('bone', toe_bones[limb[7]]) for limb in layout.limbs if limb[2] in feet}
+    stand_in.update({name: ('bone', bone) for name, bone in layout.helpers
+                     if any(limb[6] == bone and limb[2] in feet for limb in layout.limbs)})
     for limb in layout.limbs:
-        if source.foot_roll and limb[10].casefold() in attach_names:
+        if limb[2] not in feet and source.foot_roll and limb[10].casefold() in attach_names:
             raise ValueError(f'SFM rig: foot roll on {limb[2]!r} has no verified Kinora mapping')
 
     bind = skeleton.bind
@@ -86,8 +161,8 @@ def encode_rig(api, source, skeleton, model_id, attachments):
     for _, _, handle, pole, start, middle, end, *_ in layout.limbs:
         frames[handle] = bind[end]
         point = explicit_poles.get(pole)
-        if point is None:
-            point = _pole(*(bind[name][:3, 3] for name in (start, middle, end)))
+        joints = [bind[name][:3, 3] for name in (start, middle, end)]
+        point = _pole(*joints) if point is None else _straightened(point, *joints)
         frames[pole] = local_transform(np.eye(3), point)
 
     # Kinora draws a ring around X and a pad flat on Z, so these handles are turned from the frames of their bones.
@@ -103,6 +178,7 @@ def encode_rig(api, source, skeleton, model_id, attachments):
             length = np.linalg.norm(ahead)
             x, y, _ = ahead / length if length > 1e-3 else (1, 0, 0)
             shown[name] = local_transform(np.array([[x, -y, 0], [y, x, 0], [0, 0, 1]]), frames[name][:3, 3])
+    shown.update({name: frame for name, (frame, _) in feet.items()})
 
     def distance(bone, other):
         return float(np.linalg.norm(bind[bone][:3, 3] - bind[other][:3, 3]))
@@ -127,7 +203,7 @@ def encode_rig(api, source, skeleton, model_id, attachments):
     handles, operations = [], []
 
     def handle(name, parent, group, shape, size, side='middle'):
-        kind, target = parent
+        kind, target = stand_in.get(parent[1], parent)
         parent_frame = shown[target] if kind == 'handle' else bind[target] if kind == 'bone' else np.eye(4)
         loc = np.linalg.solve(parent_frame, shown[name])
         handles.append(dict(id=name, name=name, group=group, parent=_ref(kind, target), spaces=[],
@@ -135,7 +211,7 @@ def encode_rig(api, source, skeleton, model_id, attachments):
                             shape=shape, size=size, color={'side': side}))
 
     def target(ref, follower, keep_offset=False, weight=1.0):
-        kind, name = ref
+        kind, name = stand_in.get(ref[1], ref)
         matrix = shown[name] if kind == 'handle' else bind[name]
         # Without an offset the bone takes the frame that the handle has in SFM, not the turned one.
         rest = bind[follower] if keep_offset else frames[name] if kind == 'handle' else matrix
@@ -152,18 +228,35 @@ def encode_rig(api, source, skeleton, model_id, attachments):
     # At the place of the pelvis: wider, so that both can be clicked.
     handle('rig_hips', ('handle', 'rig_pelvis'), 'RigBody', 'ring', 1.25 * ring_size('rig_pelvis'))
     toes = {limb[7] for limb in layout.limbs if limb[7]}
+    toe_handles = {toe_bones[name]: name for name in toes}
+    after_paws = []
     for name, bone, parent, group in layout.fk:
+        if name in stand_in:
+            continue
         handle(name, ('handle', parent), group, 'ring', ring_size(name))
         if name not in toes:
             driver = 'rig_hips' if name == 'rig_pelvis' else name
             constraint(_operator_id('fk', layout.node_ids.get(name), bone), 'parent', bone,
                        [target(('handle', driver), bone)], name)
+            above = skeleton.parents[bone]
+            while above is not None and stand_in.get(toe_handles.get(above)) is None:
+                above = skeleton.parents[above]
+            if above is not None:
+                after_paws.append(operations.pop())
     for name, bone in layout.helpers:
+        if name in stand_in:
+            continue
         handle(name, ('bone', bone), 'RigHelpers', 'diamond', 0.03 * longest)
     for kind, limb, name, pole, start, middle, end, toe, pole_parent, group, _ in layout.limbs:
         side = {'L': 'left', 'R': 'right'}.get(limb, 'middle')
         handle(name, ('handle', 'rig_root'), group, 'pad' if kind == 'leg' else 'ring', 0.25 * reach[name], side)
         handle(pole, ('handle', pole_parent), group, 'diamond', 0.06 * reach[name], side)
+        if name in feet:
+            operations.append(dict(id=_operator_id('paw', layout.node_ids.get(name)), name=name, enabled=True,
+                                   kind='paw', bones=(start, middle, end, toe_bones[toe]), handle=name,
+                                   pole={'handle': pole}, soft=0.05, foot=feet[name][1], weight=1.0, fk_ik=1.0,
+                                   knee=0.0, heel=0.0))
+            continue
         operations.append(dict(id=_operator_id('ik', layout.node_ids.get(name)), name=name,
                                enabled=True, kind='two_bone_ik',
                                bones=(start, middle, end), handle=name, pole={'handle': pole}, soft=0.0,
@@ -172,6 +265,7 @@ def encode_rig(api, source, skeleton, model_id, attachments):
             bone = next(bone for name, bone, _, _ in layout.fk if name == toe)
             constraint(_operator_id('toe', layout.node_ids.get(toe)), 'parent', bone,
                        [target(('handle', toe), bone)], toe)
+    operations.extend(after_paws)
     for recipe, (kind, follower, targets, offset, *_) in zip(source.constraints, layout.constraints, strict=True):
         if kind not in {'point', 'orient', 'parent', 'aim'} or follower[0] != 'bone':
             raise ValueError(f'SFM rig: {kind} constraint on {follower[1]!r} has no equivalent Kinora operator')

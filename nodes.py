@@ -4,9 +4,9 @@ from uuid import uuid4
 
 import bpy
 import numpy as np
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
-from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator, PropertyGroup
+from bpy.types import Material, Menu, Node, NodeSocket, NODE_MT_add, Operator, PropertyGroup, UIList
 
 from .bake import BAKE_MAPS, NUMBERS, constant, is_driven, is_used, parameters, principled
 from .library import SUFFIX, destination, models_folder, shorten
@@ -354,8 +354,36 @@ class SourceIOKinoraSkinFamilyNode(_ModelTreeNode, Node):
 
 class SourceIOKinoraVertexGroup(PropertyGroup):
     name: StringProperty(name='Vertex group')
-    use: BoolProperty(name='Export', description='Write this vertex group into the model')
-    found: BoolProperty(options={'HIDDEN'}, description='The last refresh found the group on a mesh of the model')
+    # Nodes saved by the first version list every group of the model, and tick those to export.
+    use: BoolProperty(options={'HIDDEN'})
+
+
+def _found_groups(node, context, text):
+    """The vertex groups of the linked model with `text` in their names, without those that the node has."""
+    api = _host()
+    if api is None:
+        return []
+    # Read from the nodes themselves: the groups can be picked before the graph is ready for an export.
+    resolve = api.GraphResolver()
+    sources = [getattr(geometry, 'collection' if geometry.source_type == 'COLLECTION' else 'obj')
+               for output in _model_outputs(node) for geometry in resolve.upstream(output)
+               if geometry.bl_idname == 'SourceIOPropGeometryNode']
+    objects = {obj for source in filter(None, sources)
+               for obj in (source.all_objects if isinstance(source, bpy.types.Collection) else (source,))
+               if obj.type == 'MESH'}
+    names = {group.name for obj in objects for group in obj.vertex_groups} - {item.name for item in node.groups}
+    return sorted((name for name in names if text.casefold() in name.casefold()), key=lambda n: (n.casefold(), n))
+
+
+def _add_group(node, context):
+    name = node.search
+    if not name:
+        return
+    node.search = ''
+    if name not in node.groups:
+        item = node.groups.add()
+        item.name, item.use = name, True
+    node.active_group = node.groups.find(name)
 
 
 class SourceIOKinoraVertexGroupsNode(_ModelTreeNode, Node):
@@ -363,21 +391,72 @@ class SourceIOKinoraVertexGroupsNode(_ModelTreeNode, Node):
     bl_label = 'Kinora Vertex Groups'
     bl_description = 'Picks the vertex groups of the meshes that are written into the model, with their weights'
     groups: CollectionProperty(type=SourceIOKinoraVertexGroup)
+    active_group: IntProperty(options={'HIDDEN'})
+    search: StringProperty(name='Add', description='Search the vertex groups of the model, and add one to the list',
+                           search=_found_groups, search_options=set(), update=_add_group, options={'SKIP_SAVE'})
 
     def init(self, context):
         self.width = 250
         self.outputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups')
 
+    def merge_kind_sockets(self):
+        """Drop the groups that a node of the first version lists without a tick. SourceIO calls it by this name on
+        each update of the tree."""
+        for i in reversed(range(len(self.groups))):
+            if not self.groups[i].use:
+                self.groups.remove(i)
+
     def draw_buttons(self, context, layout):
-        layout.operator('sourceio_kinora.refresh_vertex_groups', icon='FILE_REFRESH').node = self.name
-        if not self.groups:
-            layout.label(text='Refresh lists the groups of the model meshes')
-        column = layout.column(align=True)
-        for item in self.groups:
-            column.prop(item, 'use', text=item.name, icon='NONE' if item.found else 'ERROR')
+        if _model_outputs(self):
+            layout.prop(self, 'search', text='', icon='VIEWZOOM', placeholder='Add a vertex group')
+        else:
+            layout.label(text='Link to a Kinora model output to add groups', icon='INFO')
+        if self.groups:
+            layout.template_list('SOURCEIO_KINORA_UL_vertex_groups', '', self, 'groups', self, 'active_group',
+                                 rows=min(len(self.groups), 8), maxrows=8)
 
     def recipe(self, resolve):
         return KinoraVertexGroups(tuple(item.name for item in self.groups if item.use))
+
+
+class SOURCEIO_KINORA_UL_vertex_groups(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property, index):
+        layout.label(text=item.name, icon='GROUP_VERTEX')
+        op = layout.operator('sourceio_kinora.remove_vertex_group', text='', icon='X', emboss=False)
+        op.node, op.index = data.name, index
+
+
+class SourceIOKinoraPawNode(_ModelTreeNode, Node):
+    bl_idname = 'SourceIOKinoraPawNode'
+    bl_label = 'Kinora Paw'
+    bl_description = ('Makes a leg of the SFM IK rig a paw in Kinora: a leg that stands on its toes. '
+                      'Put it between the SFM IK chain and the rig; SFM still gets an ordinary leg')
+
+    def init(self, context):
+        self.width = 200
+        self.inputs.new('SourceIOSfmIkChainSocket', 'Leg')
+        self.outputs.new('SourceIOSfmIkChainSocket', 'Paw')
+
+    @property
+    def armature(self):
+        """The armature of the rig: SourceIO's chain node asks the node after it, for its bone fields."""
+        return next((armature for link in self.outputs[0].links
+                     if (armature := getattr(link.to_node, 'armature', None)) is not None), None)
+
+    def draw_buttons(self, context, layout):
+        links = self.inputs['Leg'].links
+        if not links:
+            layout.label(text='Link an SFM IK chain', icon='INFO')
+        elif getattr(links[0].from_node, 'kind', 'LEG') != 'LEG':
+            layout.label(text='The IK chain has to be a Leg', icon='ERROR')
+        elif not getattr(links[0].from_node, 'toe_bone', '-').strip():
+            layout.label(text='Pick the Toe bone of the leg', icon='ERROR')
+
+    def recipe(self, resolve):
+        chain = _host().one_input(self, 'Leg', resolve, object, required=True)
+        if getattr(chain, 'kind', None) != 'LEG' or not chain.toe.strip():
+            raise ValueError(f'{self.name}: link an SFM IK chain of the kind Leg that has a toe bone')
+        return chain  # The export finds this node by itself.
 
 
 class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
@@ -396,12 +475,13 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
         self.model_id = f'kinora:{uuid4()}'
         for name, socket, multi in _host().MODEL_INPUT_SOCKETS:
             self.inputs.new(socket, name, use_multi_input=multi)
-        self.inputs.new(SourceIOKinoraMaterialSocket.bl_idname, 'Materials', use_multi_input=True)
+        # Before Materials: from there on, an update of the tree adds the inputs that are missing.
         self.inputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups', use_multi_input=True)
+        self.inputs.new(SourceIOKinoraMaterialSocket.bl_idname, 'Materials', use_multi_input=True)
 
     def merge_kind_sockets(self):
         """Give a node saved before an input existed that input. SourceIO calls it by this name on each update of
-        the tree; Materials is the last input of SourceIO that init adds, and Vertex groups the last of all."""
+        the tree; Materials is the last input that init adds."""
         api = _host()
         if 'Materials' in self.inputs and api is not None:
             for name, socket, multi in api.MODEL_INPUT_SOCKETS:
@@ -409,6 +489,11 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
                     self.inputs.new(socket, name, use_multi_input=multi)
             if 'Vertex groups' not in self.inputs:
                 self.inputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups', use_multi_input=True)
+            # An earlier version could add this input twice to a new node; the export reads the first one.
+            for socket in [socket for socket in self.inputs if socket.name == 'Vertex groups'][1:]:
+                for link in list(socket.links):
+                    self.id_data.links.new(link.from_socket, self.inputs['Vertex groups'])
+                self.inputs.remove(socket)
 
     def copy(self, source):
         self.model_id = f'kinora:{uuid4()}'
@@ -455,40 +540,18 @@ def _model_outputs(node):
     return found
 
 
-class SOURCEIO_KINORA_OT_refresh_vertex_groups(Operator):
-    bl_idname = 'sourceio_kinora.refresh_vertex_groups'
-    bl_label = 'Refresh Vertex Groups'
-    bl_description = 'List the vertex groups of the meshes of the model that this node is linked to'
+class SOURCEIO_KINORA_OT_remove_vertex_group(Operator):
+    bl_idname = 'sourceio_kinora.remove_vertex_group'
+    bl_label = 'Remove Vertex Group'
+    bl_description = 'Take this vertex group off the list; the mesh keeps it'
     bl_options = {'INTERNAL', 'UNDO'}
     node: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    index: IntProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
-        tree = getattr(context.space_data, 'edit_tree', None)
-        node = None if tree is None else tree.nodes.get(self.node)
-        api = _host()
-        if node is None or node.bl_idname != SourceIOKinoraVertexGroupsNode.bl_idname or api is None:
-            self.report({'ERROR'}, 'Enable compatible SourceIO and select a Kinora Vertex Groups node')
-            return {'CANCELLED'}
-        outputs = _model_outputs(node)
-        if not outputs:
-            self.report({'ERROR'}, 'Link this node to the Vertex groups input of a Kinora model output first')
-            return {'CANCELLED'}
-        try:
-            resolve = api.GraphResolver()
-            sources = [geom.source for output in outputs for geom in api.collect_model(output, resolve).geometries]
-        except (api.GraphBuildError, ValueError, TypeError) as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
-        objects = {obj for source in sources
-                   for obj in (source.all_objects if isinstance(source, bpy.types.Collection) else (source,))
-                   if obj.type == 'MESH'}
-        found = sorted({group.name for obj in objects for group in obj.vertex_groups}, key=lambda n: (n.casefold(), n))
-        picked = {item.name for item in node.groups if item.use}
-        node.groups.clear()
-        # A picked group that no mesh has any more stays, marked, so that the export can warn about it.
-        for name in (*found, *sorted(picked - set(found))):
-            item = node.groups.add()
-            item.name, item.use, item.found = name, name in picked, name in found
+        node = context.space_data.edit_tree.nodes[self.node]
+        node.groups.remove(self.index)
+        node.active_group = max(min(node.active_group, len(node.groups) - 1), 0)
         return {'FINISHED'}
 
 
@@ -533,7 +596,9 @@ class SOURCEIO_KINORA_OT_export_model(Operator):
     bl_label = 'Export Kinora Model'
     output_node: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     overwrite: BoolProperty(name='Replace existing model', options={'SKIP_SAVE'})
-    replace_rig: BoolProperty(name='Replace existing rig if one is linked', options={'SKIP_SAVE'})
+    replace_rig: BoolProperty(name='Replace existing rig', options={'SKIP_SAVE'},
+                              description='Write the linked SFM rig over the existing one. Changes made to the rig in '
+                                          'Kinora are lost. When off, the existing rig stays as it is')
 
     @classmethod
     def poll(cls, context):
@@ -624,7 +689,8 @@ class SOURCEIO_KINORA_OT_export_materials(Operator):
 
 
 _NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraBakedMaterialNode, SourceIOKinoraPbrMaterialNode,
-          SourceIOKinoraEyeMaterialNode, SourceIOKinoraSkinFamilyNode, SourceIOKinoraVertexGroupsNode)
+          SourceIOKinoraEyeMaterialNode, SourceIOKinoraSkinFamilyNode, SourceIOKinoraVertexGroupsNode,
+          SourceIOKinoraPawNode)
 
 class SOURCEIO_KINORA_MT_add(Menu):
     bl_idname = 'SOURCEIO_KINORA_MT_add'
@@ -638,7 +704,7 @@ class SOURCEIO_KINORA_MT_add(Menu):
 
 
 _CLASSES = (SourceIOKinoraMaterialSocket, SourceIOKinoraVertexGroupsSocket, SourceIOKinoraVertexGroup, *_NODES,
-            SOURCEIO_KINORA_OT_refresh_vertex_groups, SOURCEIO_KINORA_OT_browse_model,
+            SOURCEIO_KINORA_UL_vertex_groups, SOURCEIO_KINORA_OT_remove_vertex_group, SOURCEIO_KINORA_OT_browse_model,
             SOURCEIO_KINORA_OT_export_model, SOURCEIO_KINORA_OT_export_materials, SOURCEIO_KINORA_MT_add)
 
 

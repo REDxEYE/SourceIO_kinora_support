@@ -10,7 +10,7 @@ import numpy as np
 from .library import destination, ensure_root, models_folder
 from .materials import KinoraMaterial, Materials
 from .model import KinoraVertexGroups, encode_model, unit_scale
-from .rig import encode_rig, preserve_legacy_operator_ids
+from .rig import check_kept_rig, encode_rig, preserve_legacy_operator_ids
 
 
 def _open_writer(api):
@@ -65,6 +65,12 @@ def _vertex_group_names(api, output, resolve):
     return tuple(dict.fromkeys(name for row in rows for name in row.names))
 
 
+def _paws(api, output, resolve):
+    """The leg recipes that go through a Kinora Paw node."""
+    return [api.one_input(node, 'Leg', resolve, object) for node in resolve.upstream(output)
+            if node.bl_idname == 'SourceIOKinoraPawNode' and not node.mute]
+
+
 def export_materials(api, output):
     """Replace the materials of a model that is already exported, and leave its model and rig files alone."""
     writer = _open_writer(api)
@@ -87,7 +93,9 @@ def export_materials(api, output):
 
 
 def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warnings=None):
-    """Exports the model; the problems that do not stop it are added to the list `warnings`."""
+    """Exports the model; the problems that do not stop it are added to the list `warnings`.
+
+    Without `replace_rig`, a rig file that is already there stays as it is."""
     writer = _open_writer(api)
     models_folder.cache_clear()
     path = destination(output.model_path)
@@ -101,9 +109,8 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
         raise ValueError(f'{path.parent} already contains {others[0].name}; use one model per Kinora folder')
     resolve = api.GraphResolver()
     source = api.collect_model(output, resolve)
-    rp = path.with_suffix('.krig2')
-    if source.sfm_rig is not None and (rp.exists() or rp.is_symlink()) and not replace_rig:
-        raise FileExistsError(f'{rp} already exists; explicitly confirm replacing the rig')
+    rig_path = path.with_suffix('.krig2')
+    keep_rig = source.sfm_rig is not None and rig_path.exists() and not replace_rig
     linked_materials = _linked_materials(api, output, resolve)
     parent = path.parent
     # Keep staged files on the destination filesystem; the model makes the asset visible last.
@@ -114,12 +121,16 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
         materials = Materials(api, linked_materials, parent, writer, stage, source)
         payload, skeleton = encode_model(api, source, identity, path.stem, unit_scale(scene), materials,
                                          _vertex_group_names(api, output, resolve), warnings)
-        rig = None if source.sfm_rig is None else encode_rig(api, source.sfm_rig, skeleton, identity, payload['attachments'])
+        if keep_rig:
+            check_kept_rig(writer.inspect_rig(rig_path), identity,
+                           {bone['name'].casefold() for bone in payload['bones']})
+        rig = None if source.sfm_rig is None or keep_rig else encode_rig(
+            api, source.sfm_rig, skeleton, identity, payload['attachments'], _paws(api, output, resolve),
+            payload['vertices'])
         staged_model = stage / path.name
         payload['fingerprint'] = _fingerprint(writer, payload)
         unchanged = path.is_file() and writer.model_fingerprint(path) == payload['fingerprint']
         writer.write_model(staged_model, payload)
-        rig_path = path.with_suffix('.krig2')
         staged_rig = None
         if rig is not None:
             staged_rig = stage / rig_path.name
