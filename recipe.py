@@ -180,7 +180,7 @@ def _tree_nodes(output):
     return found
 
 
-def encode_recipe(output, source, scale, layout, rig, split):
+def encode_recipe(output, source, scale, layout, rig, split, y_tip):
     """The recipe of a model as bytes. `layout`: the records of its meshes. `rig`: its captured armature or None. `split`:
     the parts of each material that has UDIMs, by its resource ID."""
     reader = _TreeReader()
@@ -198,6 +198,8 @@ def encode_recipe(output, source, scale, layout, rig, split):
                            display=obj.data.display_type, in_front=obj.show_in_front,
                            bones={bone.name: (obj.data.bones[bone.name].length, obj.data.bones[bone.name].use_deform)
                                   for bone in rig.bones})
+        if y_tip:
+            data['rig']['y_tip'] = sorted(y_tip)
     for geometry in source.geometries:
         if isinstance(geometry.source, bpy.types.Collection):
             reader.collections.setdefault(geometry.source.name, [obj.name for obj in geometry.source.all_objects])

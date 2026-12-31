@@ -52,7 +52,7 @@ The add-on finds your Kinora library by itself. Exporting again writes only what
 | Helper, axis and aim bones | :heavy_check_mark: |
 | SFM rig, as an editable Kinora rig | :heavy_check_mark: With digitigrade legs. No finger curl sliders, and foot roll only on digitigrade legs |
 | Eyeballs that turn to look | :heavy_check_mark: Eyelids do not follow the look |
-| Jiggle bones | :x: |
+| SourceIO Jiggle bone and Jiggle chain | :heavy_check_mark: Uses Kinora's Source-style spring simulation |
 | Vertex animation | :x: |
 
 A linked feature that is not supported stops the export with a message.

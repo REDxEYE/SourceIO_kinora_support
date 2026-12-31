@@ -12,7 +12,7 @@ from mathutils import Matrix
 from .bake import BAKE_MAPS, NUMBERS
 from .library import models_folder, shorten
 from .materials import EYE_MAPS, MAPS, Materials
-from .model import BASIS, unit_scale
+from .model import BASIS, JIGGLE_Y_TIP, unit_scale
 from .recipe import TreeBuilder, decode_recipe, groups_of, unpack
 
 
@@ -509,9 +509,13 @@ def _armature(context, model, recipe, scale, collection, made):
     rig.show_in_front = record.get('in_front', False)
     data.display_type = record.get('display', 'OCTAHEDRAL')
     binds = []
+    y_tip = set(record.get('y_tip', ()))
     for bone in model['bones']:
         bind = np.linalg.inv(np.array([*bone['inverse_bind'], (0, 0, 0, 1)], dtype=np.float64))
-        left, _, right = np.linalg.svd(BASIS.T @ bind[:3, :3])
+        rotation = BASIS.T @ bind[:3, :3]
+        if bone['name'] in y_tip:
+            rotation = rotation @ JIGGLE_Y_TIP.T
+        left, _, right = np.linalg.svd(rotation)
         # A bone of Blender has no scale and is no mirror, as a few of SFM are.
         bind[:3, :3] = left @ np.diag((1, 1, np.sign(np.linalg.det(left @ right)))) @ right
         bind[:3, 3] = BASIS.T @ bind[:3, 3] / scale

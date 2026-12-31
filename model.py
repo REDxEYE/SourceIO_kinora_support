@@ -11,6 +11,9 @@ from .recipe import mesh_record, pack
 
 
 BASIS = np.array(((0, -1, 0), (1, 0, 0), (0, 0, 1)), dtype=np.float64)
+# Source jiggles simulate along local +Z; a Blender bone's head-to-tail axis is +Y.
+JIGGLE_Y_TIP = np.array(((1, 0, 0), (0, 0, 1), (0, -1, 0)))
+_IDENTITY_ROTATION = np.eye(3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,9 +135,10 @@ def _mesh_streams(mesh, world, scale, needs_tangents):
 
 
 class Skeleton:
-    def __init__(self, rig, scale):
+    def __init__(self, rig, scale, y_tip=()):
         self.rig = rig
         self.scale = scale
+        self.y_tip = frozenset(y_tip)
         self.indices = {} if rig is None else {bone.name: i for i, bone in enumerate(rig.bones)}
         if len({name.lower() for name in self.indices}) != len(self.indices):
             raise ValueError('Kinora bone names must not differ only by case')
@@ -152,7 +156,7 @@ class Skeleton:
             rotation = left @ right
             if not np.allclose(stretch, 1, atol=1e-3) or np.linalg.det(rotation) <= 0:
                 raise ValueError(f'{bone.name}: unsupported rest scale, shear or reflection')
-            matrix[:3, :3] = BASIS @ rotation
+            matrix[:3, :3] = BASIS @ rotation @ JIGGLE_Y_TIP if bone.name in self.y_tip else BASIS @ rotation
             matrix[:3, 3] = BASIS @ matrix[:3, 3] * scale
             self.bind[bone.name] = matrix
             local = matrix if bone.parent is None else np.linalg.solve(self.bind[bone.parent], matrix)
@@ -197,51 +201,73 @@ class Skeleton:
             attachments.append(dict(name='eyes', bone=self.index(shared), matrix=matrix[:3].tolist()))
         return result
 
-    def attach(self, source, api):
+    def attach(self, source, api, rules, export_scale):
+        from SourceIO.blender_bindings.source1.model_export.procedural_bones import jiggle_rule_values
         result = []
         indices = {}
         for item in source.attachments:
             if item.name.casefold() in indices:
                 raise ValueError(f'Duplicate attachment {item.name!r}')
             indices[item.name.casefold()] = len(result)
-            matrix = local_transform(source_euler(item.rotation), np.asarray(item.position) * self.scale)
+            frame = JIGGLE_Y_TIP.T if item.bone in self.y_tip else _IDENTITY_ROTATION
+            matrix = local_transform(frame @ source_euler(item.rotation), frame @ item.position * self.scale)
             result.append(dict(name=item.name, bone=self.index(item.bone), matrix=matrix[:3].tolist()))
 
-        for rule in source.procedural:
-            bone = self.bones[self.index(rule.bone)] if hasattr(rule, 'bone') else None
-            if bone is not None and 'procedural' in bone:
+        for rule in rules:
+            bone = self.bones[self.index(rule.bone)]
+            if 'procedural' in bone:
                 raise ValueError(f'{rule.bone}: more than one procedural rule')
             if isinstance(rule, api.HelperBoneRecipe):
                 control_index = self.index(rule.control)
                 control = self.locals[rule.control]
+                control_frame = JIGGLE_Y_TIP if rule.control in self.y_tip else _IDENTITY_ROTATION
                 rest = self.locals[rule.bone]
                 triggers = []
                 for t in rule.triggers:
                     delta = Euler(t.helper_rotation, 'XYZ').to_matrix()
                     target = rest @ local_transform(delta, np.asarray(t.helper_location) * self.scale)
-                    trigger = control[:3, :3] @ np.asarray(Euler(t.control_rotation, 'XYZ').to_matrix())
+                    delta_control = np.asarray(Euler(t.control_rotation, 'XYZ').to_matrix())
+                    trigger = control[:3, :3] @ control_frame.T @ delta_control @ control_frame
                     triggers.append(dict(inverse_tolerance=1 / radians(t.tolerance), trigger=xyzw(trigger),
                                          position=target[:3, 3].tolist(), rotation=xyzw(target[:3, :3])))
                 data = dict(kind='quat_interp', control=control_index, triggers=triggers)
             elif isinstance(rule, api.AxisInterpRecipe):
                 control_index = self.index(rule.control)
-                root = self.parents[rule.bone] is None
-                basis = BASIS if root else np.eye(3)
+                parent = self.parents[rule.bone]
+                basis = (BASIS if parent is None else
+                         JIGGLE_Y_TIP.T if parent in self.y_tip else _IDENTITY_ROTATION)
                 poses = rule.poses
-                if self.parents[rule.control] is None:
+                control_parent = self.parents[rule.control]
+                if control_parent is None:
                     poses = (poses[3], poses[2], poses[0], poses[1], poses[4], poses[5])
-                data = dict(kind='axis_interp', control=control_index, axis=rule.axis - 1,
+                elif control_parent in self.y_tip:
+                    poses = (poses[0], poses[1], poses[5], poses[4], poses[2], poses[3])
+                axis = rule.axis - 1
+                if rule.control in self.y_tip:
+                    if axis == 2:  # Old +Z is new -Y; reverse the direction picked by the control.
+                        poses = (poses[1], poses[0], poses[3], poses[2], poses[5], poses[4])
+                    axis = (0, 2, 1)[axis]
+                data = dict(kind='axis_interp', control=control_index, axis=axis,
                             positions=[(basis @ p * self.scale).tolist() for p, _ in poses],
                             rotations=[xyzw(basis @ source_euler(r)) for _, r in poses])
             elif isinstance(rule, api.AimRecipe):
                 if rule.attachment and rule.target.casefold() not in indices:
                     raise ValueError(f'{rule.bone}: missing aim attachment {rule.target!r}')
                 target = indices[rule.target.casefold()] if rule.attachment else self.index(rule.target)
+                frame = JIGGLE_Y_TIP.T if rule.parent in self.y_tip else _IDENTITY_ROTATION
                 data = dict(kind='aim_at_attachment' if rule.attachment else 'aim_at_bone',
                             parent=self.index(rule.parent), target=target, aim=rule.aim, up=rule.up,
-                            base=(np.asarray(rule.position) * self.scale).tolist())
+                            base=(frame @ rule.position * self.scale).tolist())
+            elif isinstance(rule, api.JiggleBoneRecipe):
+                spring = jiggle_rule_values(rule)
+                for field in ('length', *(f'base_{edge}_{axis}' for edge in ('min', 'max')
+                                          for axis in ('left', 'up', 'forward'))):
+                    spring[field] *= export_scale  # The recipe already uses Source units, like Kinora.
+                spring.update(boing_impact_speed=0, boing_impact_angle=0, boing_damping_rate=0,
+                              boing_frequency=0, boing_amplitude=0)
+                data = dict(kind='jiggle', spring=spring)
             else:
-                raise ValueError(f'{getattr(rule, "bone", "Procedural bones")}: Kinora does not simulate jiggle rules')
+                raise ValueError(f'{rule.bone}: unsupported procedural rule {type(rule).__name__}')
             bone['procedural'] = data
         return result
 
@@ -384,7 +410,8 @@ def _vertex_groups(picked, names, warnings):
     return groups
 
 
-def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None, layout=None):
+def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None, layout=None,
+                 *, export_scale=1.0):
     """`vertex_group_names`: the vertex groups of the meshes to write into the model; `warnings` gets the problems
     that do not stop the export; `layout` gets the records of the meshes for the recipe of the file."""
     if len({group.casefold() for group in vertex_group_names}) != len(vertex_group_names):
@@ -440,8 +467,12 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
     if errors:
         raise ValueError('; '.join(f'Advanced flex Text {text!r}: {error}' for text, error in errors.items()))
     face = Face(api, shaped, entries, advanced)
-    skeleton = Skeleton(rig, scale)
-    attachments = skeleton.attach(source, api)
+    from SourceIO.blender_bindings.source1.model_export.procedural_bones import expand_jiggle_chains
+
+    rules = tuple(expand_jiggle_chains(source.procedural))
+    skeleton = Skeleton(rig, scale, (rule.bone for rule in rules
+                                    if isinstance(rule, api.JiggleBoneRecipe) and rule.y_forward))
+    attachments = skeleton.attach(source, api, rules, export_scale)
     eyeballs = skeleton.eyes(source.models, attachments)
     if eyeballs:
         face.add_eye_controllers()

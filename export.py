@@ -129,9 +129,10 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
         layout = []
         scale = unit_scale(scene) * output.export_scale
         payload, skeleton = encode_model(api, source, identity, path.stem, scale, materials,
-                                         _vertex_group_names(api, output, resolve), warnings, layout)
+                                         _vertex_group_names(api, output, resolve), warnings, layout,
+                                         export_scale=output.export_scale)
         payload['recipe'] = encode_recipe(output, source, scale, layout, skeleton.rig,
-                                          materials.split_names())
+                                          materials.split_names(), skeleton.y_tip)
         if keep_rig:
             check_kept_rig(writer.inspect_rig(rig_path), identity,
                            {bone['name'].casefold() for bone in payload['bones']})
