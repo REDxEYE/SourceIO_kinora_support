@@ -64,7 +64,8 @@ def preserve_legacy_operator_ids(rig, existing):
     if existing['model_id'] != rig['model_id']:
         raise ValueError('The existing rig belongs to another model')
     old_groups, new_groups = {}, {}
-    for old in existing['operators']:
+    # A newer rig exposes only its revision and model ID; replacing it is explicit.
+    for old in existing.get('operators', ()):
         if re.fullmatch(r'(?:ik|constraint)_\d+', old['id']):
             old_groups.setdefault(_legacy_key(old), []).append(old)
     for operator in rig['operators']:
@@ -88,7 +89,7 @@ def check_kept_rig(rig, model_id, bones):
     def visit(value):
         if isinstance(value, dict):
             for key, item in value.items():
-                if key in {'bone', 'bones', 'follower', 'toe'}:
+                if key in {'bone', 'bones', 'follower', 'toe', 'from', 'hand'}:
                     names = item if isinstance(item, list) else [item]
                     missing.update(name for name in names if name and name.casefold() not in bones)
                 else:
@@ -97,7 +98,7 @@ def check_kept_rig(rig, model_id, bones):
             for item in value:
                 visit(item)
 
-    visit([rig['handles'], rig['operators']])
+    visit([rig['handles'], rig['operators'], rig['overrides']])
     if missing:
         raise ValueError(f'The existing rig uses bones that the model no longer has: {", ".join(sorted(missing))}; '
                          'tick Replace existing rig')

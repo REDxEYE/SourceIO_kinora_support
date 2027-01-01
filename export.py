@@ -141,8 +141,16 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
             if old_names != skeleton.bone_names:
                 raise ValueError('Bone names changed; link the SFM rig and tick Replace existing rig')
         if keep_rig:
-            check_kept_rig(writer.inspect_rig(rig_path), identity,
-                           {bone['name'].casefold() for bone in payload['bones']})
+            existing = writer.inspect_rig(rig_path, allow_newer=True)
+            bones = {bone['name'].casefold() for bone in payload['bones']}
+            if existing.get('incomplete'):
+                if existing['model_id'] != identity or writer.model_id(path) != identity:
+                    raise ValueError('Cannot keep the newer rig without its matching exported model')
+                old_bones = {bone['name'] for bone in writer.read_model(path)['bones']}
+                if missing := sorted(name for name in old_bones if name.casefold() not in bones):
+                    raise ValueError('Cannot verify the newer rig after removing bones: ' + ', '.join(missing))
+            else:
+                check_kept_rig(existing, identity, bones)
         rig = None if source.sfm_rig is None or keep_rig else encode_rig(
             api, source.sfm_rig, skeleton, identity, payload['attachments'], _paws(api, output, resolve),
             payload['vertices'])
@@ -155,7 +163,7 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
             staged_rig = stage / rig_path.name
             replacing_rig = rig_path.exists()
             if replacing_rig:
-                preserve_legacy_operator_ids(rig, writer.inspect_rig(rig_path))
+                preserve_legacy_operator_ids(rig, writer.inspect_rig(rig_path, allow_newer=True))
             writer.write_rig(staged_rig, rig, model_path=staged_model)
             if replacing_rig:
                 if cmp(staged_rig, rig_path, shallow=False):
