@@ -1,6 +1,6 @@
 from dataclasses import dataclass, replace
 from filecmp import cmp
-from hashlib import file_digest, sha256
+from hashlib import blake2b, file_digest
 from pathlib import Path
 from shutil import copyfile
 from uuid import UUID, uuid5
@@ -109,7 +109,7 @@ class Materials:
         return base
 
     def _stage_baked(self, stem, value):
-        fingerprint = f'{self.writer.__version__}:{sha256(self.baker.digest(value).encode()).hexdigest()}'
+        fingerprint = f'{self.writer.__version__}:{blake2b(self.baker.digest(value).encode(), digest_size=32).hexdigest()}'
         relative = Path('textures', stem + '.ktx2')
         if self.writer.texture_fingerprint(self.parent / relative) == fingerprint:
             return
@@ -130,11 +130,13 @@ class Materials:
     @staticmethod
     def _digest(role, source, axes):
         """What a texture is made from."""
-        digest = sha256(repr((role, axes, sorted((name, item) for name, item in source.items()
-                                                 if name not in {'pixels', 'path'}))).encode())
+        # BLAKE2b: the pixels of a 4K texture are hundreds of MB, which Blender's SHA-256 reads at ~60 MB/s. 256 bits:
+        # the writer takes fingerprints of at most 128 characters.
+        digest = blake2b(repr((role, axes, sorted((name, item) for name, item in source.items()
+                                                 if name not in {'pixels', 'path'}))).encode(), digest_size=32)
         if source['kind'] == 'png':
             with source['path'].open('rb') as stream:
-                digest.update(file_digest(stream, 'sha256').digest())
+                digest.update(file_digest(stream, 'blake2b').digest())
         else:
             digest.update(np.ascontiguousarray(source['pixels']).ravel())
         return digest.hexdigest()
