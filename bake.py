@@ -542,6 +542,8 @@ class _Session:
         self.objects = []
         self.planes = []
         self.data = []
+        self.uv_area = 0.0  # Of the faces with the material on `objects`, on their own UVs.
+        self.collapsed = False  # Those faces all lie on one point of the texture.
 
     def pixels(self, item):
         """The baked map, bottom row first: H×W for a channel, H×W×3 of stored values otherwise."""
@@ -554,6 +556,8 @@ class _Session:
             elif not flat and not self.objects:
                 for obj, slots in self.baker._objects(item.material):
                     self._add(obj, slots, item.udim)
+                if self.objects and self.uv_area < 1e-12:
+                    self._lay_out()
             objects = self.planes if flat else self.objects
             batch = [item]
             if item.role == 'channel' and item.label != 'Occlusion':  # Three grey maps fit into one bake.
@@ -671,6 +675,8 @@ class _Session:
         corners = coords.reshape(-1, 2)[triangles.reshape(-1, 3)[np.isin(owners, list(slots))]]
         if not len(corners):
             return
+        (u1, v1), (u2, v2) = (corners[:, 1] - corners[:, 0]).T, (corners[:, 2] - corners[:, 0]).T
+        self.uv_area += float(np.abs(u1 * v2 - v1 * u2).sum()) / 2
         baked = bpy.data.objects.new('Kinora bake', mesh)
         self.data.append((bpy.data.objects, baked))
         baked.matrix_world = obj.matrix_world
@@ -686,6 +692,38 @@ class _Session:
             target = moved.name
             mesh.uv_layers[render].active_render = True
         self.objects.append((baked, target, coords, tiles))
+
+    def _lay_out(self):
+        """Faces whose UVs all lie on one point show one texel of the texture, often a mesh that was never unwrapped.
+        Bake each face in a cell of its own on a UV map of the copy (the shader keeps reading the real UVs); `_bake`
+        then fills the texture with the mean, so the texel holds what the faces show on average."""
+        self.collapsed = True
+        count = sum(len(obj.data.polygons) for obj, *_ in self.objects)
+        # Cells of at least 4 texels on the smallest map; more faces than cells share them.
+        side = max(1, min(int(np.ceil(np.sqrt(count))), min(item.size for item in self.maps) // 4))
+        first = 0
+        for i, (obj, target, _, _) in enumerate(self.objects):
+            mesh = obj.data
+            render = next(uv.name for uv in mesh.uv_layers if uv.active_render)
+            if target == render:
+                layer = mesh.uv_layers.new(name='Kinora bake', do_init=False)
+                if layer is None:
+                    raise ValueError(f'{obj.name}: remove a UV map; laying out the faces for the bake needs a free one')
+                target = layer.name
+                mesh.uv_layers[render].active_render = True
+            totals = np.empty(len(mesh.polygons), dtype=np.int32)
+            mesh.polygons.foreach_get('loop_total', totals)
+            starts = np.empty(len(mesh.polygons), dtype=np.int32)
+            mesh.polygons.foreach_get('loop_start', starts)
+            # Each face as a regular polygon inside its cell.
+            corner = np.arange(len(mesh.loops)) - np.repeat(starts, totals)
+            angle = 2 * np.pi * corner / np.repeat(totals, totals)
+            cell = (first + np.repeat(np.arange(len(mesh.polygons)), totals)) % (side * side)
+            coords = np.stack(((cell % side + 0.5 + 0.45 * np.cos(angle)) / side,
+                               (cell // side + 0.5 + 0.45 * np.sin(angle)) / side), axis=1).astype(np.float32)
+            mesh.uv_layers[target].data.foreach_set('uv', coords.ravel())
+            first += len(mesh.polygons)
+            self.objects[i] = (obj, target, coords, [(0, 0)])
 
     def _bake(self, batch, objects):
         size = batch[0].size
@@ -767,9 +805,16 @@ class _Session:
             normals[normals[:, 2] < 0] *= -1
             normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-6)
             pixels[covered, :3] = normals * 0.5 + 0.5
+        if self.collapsed and objects is self.objects and (covered := pixels[..., 3] > 0).any():
+            mean = pixels[covered, :3].mean(axis=0)
+            if kind == 'NORMAL':
+                normal = mean * 2 - 1
+                mean = normal / max(np.linalg.norm(normal), 1e-6) * 0.5 + 0.5
+            return np.broadcast_to(mean, (size, size, 3)).copy()
         filled = _fill(pixels)
         if filled is None:
-            raise ValueError(f'{batch[0].material.name}: no faces with this material lie on its texture')
+            raise ValueError(f'{batch[0].material.name}: its faces cover no texel of its {size}×{size} {label} '
+                             'texture; unwrap the UV map of its meshes, or bake at a higher resolution')
         return filled
 
     def close(self):
