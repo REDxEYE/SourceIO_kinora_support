@@ -1,3 +1,4 @@
+import ast
 from dataclasses import replace
 from importlib import import_module
 import json
@@ -8,11 +9,12 @@ import bpy
 import numpy as np
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
-from bpy.types import (Material, Menu, Node, NodeSocket, NODE_MT_add, Operator, PropertyGroup, TOPBAR_MT_file_import,
-                       UIList)
+from bpy.types import (Material, Menu, Node, NodeCustomGroup, NodeSocket, NODE_MT_add, Operator, PropertyGroup,
+                       TOPBAR_MT_file_import, UIList)
 from bpy_extras.io_utils import ImportHelper
 
 from .bake import BAKE_MAPS, NUMBERS, constant, image_of, image_udims, is_driven, is_used, parameters, principled
+from .correctives import DriverGroup, DriverRule, Transform, collect as collect_correctives, parse_remap
 from .library import SUFFIX, destination, models_folder, shorten
 from .materials import EYE_MAPS, MAPS, KinoraMaterial
 from .model import KinoraVertexGroups, unit_scale
@@ -68,6 +70,25 @@ class SourceIOKinoraVertexGroupsSocket(NodeSocket):
     @classmethod
     def draw_color_simple(cls):
         return (0.35, 0.75, 0.45, 1)
+
+
+class _DriverSocket:
+    def draw(self, context, layout, node, text):
+        layout.label(text=text)
+
+    @classmethod
+    def draw_color_simple(cls):
+        return (0.88, 0.48, 0.25, 1)
+
+
+class SourceIOKinoraDriverSocket(_DriverSocket, NodeSocket):
+    bl_idname = 'SourceIOKinoraDriverSocket'
+    bl_label = 'Kinora drivers'
+
+
+class SourceIOKinoraBoneFetchSocket(_DriverSocket, NodeSocket):
+    bl_idname = 'SourceIOKinoraBoneFetchSocket'
+    bl_label = 'Kinora bone channel'
 
 
 class _MaterialNode(_ModelTreeNode):
@@ -492,7 +513,251 @@ class SourceIOKinoraPawNode(_ModelTreeNode, Node):
         return chain  # The export finds this node by itself.
 
 
-_BONE_NAMES_INPUT = ('Bone names', 'SourceIOBoneNamesSocket', False)
+class SourceIOKinoraBoneFetchNode(_ModelTreeNode, Node):
+    bl_idname = 'SourceIOKinoraBoneFetchNode'
+    bl_label = 'Bone Fetch'
+    bl_description = 'Read a bone transform from the solved pose, after IK'
+    variable: StringProperty(name='Variable', default='bone_x')
+    armature: PointerProperty(name='Armature', type=bpy.types.Object, poll=lambda self, obj: obj.type == 'ARMATURE')
+    bone: StringProperty(name='Bone')
+    export_bone: StringProperty(name='Export bone', description='Export skeleton bone that stands in for this bone; '
+                                'overrides the Bone remap table. Leave empty to use the same name')
+    channel: EnumProperty(name='Channel', items=tuple((f'{kind}_{axis}', f'{label} {axis.upper()}', '')
+                                                       for kind, label in [('rot', 'Rotation'), ('loc', 'Location')]
+                                                       for axis in 'xyz'))
+    space: EnumProperty(name='Space', items=(('local', 'Local', 'Relative to the bone’s rest transform'),
+                                            ('model', 'Model', 'Absolute rotation in the model frame')))
+    order: EnumProperty(name='Euler order', items=tuple((order.lower(), order, '') for order in
+                                                        ('XYZ', 'XZY', 'YXZ', 'YZX', 'ZXY', 'ZYX')))
+
+    def init(self, context):
+        self.width = 210
+        self.outputs.new(SourceIOKinoraBoneFetchSocket.bl_idname, 'Value')
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, 'variable')
+        layout.prop(self, 'armature')
+        if self.armature:
+            layout.prop_search(self, 'bone', self.armature.data, 'bones')
+        layout.prop(self, 'export_bone')
+        layout.prop(self, 'channel')
+        layout.prop(self, 'space')
+        if self.channel.startswith('rot_'):
+            layout.prop(self, 'order')
+
+    def recipe(self, resolve):
+        if not self.variable.isidentifier():
+            raise ValueError(f'{self.name}: enter a valid expression variable name')
+        if self.armature is None or self.bone not in self.armature.data.bones:
+            raise ValueError(f'{self.name}: choose a bone in an armature')
+        if self.space == 'model' and self.channel.startswith('loc_'):
+            raise ValueError(f'{self.name}: only rotation supports Model space')
+        return self.variable, Transform(self.armature, self.bone, self.space, self.channel,
+                                        self.order if self.channel.startswith('rot_') else 'xyz', self.export_bone)
+
+
+class SourceIOKinoraDriverExpressionNode(_ModelTreeNode, Node):
+    bl_idname = 'SourceIOKinoraDriverExpressionNode'
+    bl_label = 'Driver Expression'
+    bl_description = 'Replace the manual flex for one shape with an expression driven by bone channels'
+    obj: PointerProperty(name='Mesh', type=bpy.types.Object, poll=lambda self, obj: obj.type == 'MESH')
+    shape: StringProperty(name='Shape key')
+    expression: StringProperty(name='Expression', default='clamp(bone_x)')
+    export_driver: BoolProperty(name='Export driver', default=True,
+                                description='Disable this driver without picking it up again from Blender')
+
+    def init(self, context):
+        self.width = 240
+        self.inputs.new(SourceIOKinoraBoneFetchSocket.bl_idname, 'Variables', use_multi_input=True)
+        self.outputs.new(SourceIOKinoraDriverSocket.bl_idname, 'Rule')
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, 'obj')
+        if self.obj and self.obj.data.shape_keys:
+            layout.prop_search(self, 'shape', self.obj.data.shape_keys, 'key_blocks', text='Shape')
+        layout.prop(self, 'export_driver')
+        row = layout.row()
+        row.active = self.export_driver
+        row.prop(self, 'expression', text='')
+
+    def recipe(self, resolve):
+        if not self.export_driver or self.mute:
+            return DriverRule(self.obj, self.shape, '', (), enabled=False)
+        if (self.obj is None or not (keys := self.obj.data.shape_keys) or self.shape not in keys.key_blocks
+                or keys.key_blocks[self.shape] == keys.reference_key or keys.key_blocks[self.shape].mute):
+            raise ValueError(f'{self.name}: choose a non-muted shape key on the target mesh')
+        inputs = tuple(_host().many_inputs(self, 'Variables', resolve, tuple))
+        if len(dict(inputs)) != len(inputs):
+            raise ValueError(f'{self.name}: expression variable names must be unique')
+        return DriverRule(self.obj, self.shape, self.expression, inputs)
+
+
+def _remap_of(node):
+    try:
+        return parse_remap(node.bone_remap.as_string()) if node.bone_remap else ()
+    except ValueError as error:
+        raise ValueError(f'{node.name}: {error}') from error
+
+
+class SourceIOKinoraDriversNode(_ModelTreeNode, Node):
+    bl_idname = 'SourceIOKinoraDriversNode'
+    bl_label = 'Driver Rules'
+    bl_description = 'Export Blender shape-key drivers and editable Kinora driver expressions'
+    automatic: BoolProperty(name='Read Blender drivers', default=True,
+                            description='Use supported shape-key drivers from all objects in the linked model')
+    bone_remap: PointerProperty(name='Bone remap', type=bpy.types.Text,
+                                description='Text with lines "Blender bone = export skeleton bone" for drivers that '
+                                'read bones the export skeleton does not have')
+
+    def init(self, context):
+        self.width = 225
+        self.inputs.new(SourceIOKinoraDriverSocket.bl_idname, 'Rules', use_multi_input=True)
+        self.outputs.new(SourceIOKinoraDriverSocket.bl_idname, 'Drivers')
+
+    def draw_buttons(self, context, layout):
+        # Old files can still connect a flat collector straight to the model output.
+        if not self.id_data.interface.items_tree.get('Drivers'):
+            layout.prop(self, 'automatic')
+            layout.prop(self, 'bone_remap')
+            op = layout.operator('sourceio_kinora.generate_bone_remap', icon='BONE_DATA')
+            op.tree_name, op.driver_node = self.id_data.name, self.name
+            op = layout.operator('sourceio_kinora.generate_drivers', icon='DRIVER')
+            op.tree_name, op.driver_node = self.id_data.name, self.name
+
+    def recipe(self, resolve):
+        rules = []
+        for link in resolve.links(self.inputs['Rules']):
+            socket = link.from_socket
+            seen = set()
+            while socket.node.bl_idname == 'NodeReroute':
+                if socket in seen:
+                    raise ValueError(f'{self.name}: cycle in driver rule links')
+                seen.add(socket)
+                links = resolve.links(socket.node.inputs[0])
+                if not links:
+                    break
+                socket = links[0].from_socket
+            # A muted expression is an intentional exclusion, not a bypass to its Bone Fetch.
+            expr = socket.node
+            if not isinstance(expr, SourceIOKinoraDriverExpressionNode):
+                raise ValueError(f'{self.name}: Rules accepts only Driver Expressions')
+            rules.append(expr.recipe(resolve) if expr.mute else resolve(socket))
+        return DriverGroup(self.automatic, tuple(rules), _remap_of(self))
+
+
+class SourceIOKinoraDriverGroupNode(_ModelTreeNode, NodeCustomGroup):
+    bl_idname = 'SourceIOKinoraDriverGroupNode'
+    bl_label = 'Kinora Drivers'
+    bl_description = 'Scan the model’s Blender drivers and keep editable driver rules in an inner group'
+    automatic: BoolProperty(name='Read Blender drivers', default=True,
+                            description='Use supported shape-key drivers from all objects in the linked model')
+    bone_remap: PointerProperty(name='Bone remap', type=bpy.types.Text,
+                                description='Text with lines "Blender bone = export skeleton bone" for drivers that '
+                                'read bones the export skeleton does not have')
+
+    def init(self, context):
+        self.width = 225
+        self.create_tree()
+        self.outputs.new(SourceIOKinoraDriverSocket.bl_idname, 'Drivers')
+
+    def create_tree(self):
+        inner = bpy.data.node_groups.new(f'Drivers - {self.name}', _TREE_ID)
+        inner.use_fake_user = True
+        inner.interface.new_socket(name='Drivers', in_out='OUTPUT', socket_type=SourceIOKinoraDriverSocket.bl_idname)
+        self.node_tree = inner
+        sink = inner.nodes.new('NodeGroupOutput')
+        sink.is_active_output = True
+        sink.location = (290, 0)
+        collector = inner.nodes.new(SourceIOKinoraDriversNode.bl_idname)
+        inner.links.new(collector.outputs['Drivers'], sink.inputs['Drivers'])
+        return inner
+
+    def copy(self, source):
+        if source.node_tree is not None:
+            self.node_tree = source.node_tree.copy()
+            self.node_tree.use_fake_user = True
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, 'automatic')
+        layout.prop(self, 'bone_remap')
+        op = layout.operator('sourceio_kinora.generate_bone_remap', icon='BONE_DATA')
+        op.tree_name, op.driver_node = self.id_data.name, self.name
+        layout.operator('sourceio_kinora.edit_driver_group', icon='NODETREE').node_name = self.name
+        op = layout.operator('sourceio_kinora.generate_drivers', icon='DRIVER')
+        op.tree_name, op.driver_node = self.id_data.name, self.name
+
+    def sink(self):
+        if self.node_tree is not None:
+            outputs = [node for node in self.node_tree.nodes if node.type == 'GROUP_OUTPUT']
+            return next((node for node in outputs if node.is_active_output), outputs[0] if outputs else None)
+        return None
+
+    def recipe(self, resolve):
+        sink = self.sink()
+        if sink is None:
+            raise ValueError(f'{self.name}: open Edit Driver Group to restore its inner tree, or add a Group Output')
+        group = _host().one_input(sink, 'Drivers', resolve, DriverGroup, required=True)
+        remap = {**dict(group.remap), **dict(_remap_of(self))}
+        return replace(group, automatic=self.automatic, remap=tuple(remap.items()))
+
+
+def add_driver_nodes(node, rules):
+    """Add editable rules, leaving existing generated or manually edited rules intact."""
+    tree = node.id_data
+    expressions = [link.from_node for link in node.inputs['Rules'].links
+                   if link.from_node.bl_idname == SourceIOKinoraDriverExpressionNode.bl_idname]
+    targets = {(expr.obj, expr.shape) for expr in expressions}
+    fetch_names, fetches = set(), {}
+    for expr in expressions:
+        for link in expr.inputs['Variables'].links:
+            fetch = link.from_node
+            if fetch.bl_idname == SourceIOKinoraBoneFetchNode.bl_idname:
+                fetch_names.add(fetch.variable)
+                if (fetch.armature and fetch.bone in fetch.armature.data.bones and fetch.variable.isidentifier()
+                        and (fetch.space != 'model' or fetch.channel.startswith('rot_'))):
+                    fetches.setdefault(fetch.recipe(None)[1], fetch)
+    x, y = node.location_absolute
+    count = 0
+    for rule in rules:
+        if (rule.obj, rule.shape) in targets:
+            continue
+        targets.add((rule.obj, rule.shape))
+        names, used = {}, {}
+        for variable, transform in rule.inputs:
+            fetch = fetches.get(transform)
+            if fetch is None:
+                name = f'bone_{len(fetch_names) + 1}'
+                while name in fetch_names:
+                    name += '_'
+                fetch_names.add(name)
+                fetch = tree.nodes.new(SourceIOKinoraBoneFetchNode.bl_idname)
+                fetch.label = f'{transform.bone} · {transform.channel}'
+                fetch.variable, fetch.armature, fetch.bone = name, transform.armature, transform.bone
+                fetch.channel, fetch.space, fetch.order = transform.channel, transform.space, transform.order
+                fetch.export_bone = transform.export_bone
+                fetch.location = (x - 680, y - 220 * len(fetches))
+                fetches[transform] = fetch
+            names[variable] = fetch.variable
+            used[fetch.variable] = fetch
+
+        class Rename(ast.NodeTransformer):
+            def visit_Name(self, identifier):
+                identifier.id = names.get(identifier.id, identifier.id)
+                return identifier
+
+        expr = tree.nodes.new(SourceIOKinoraDriverExpressionNode.bl_idname)
+        expr.label, expr.obj, expr.shape = rule.shape, rule.obj, rule.shape
+        expr.expression = ast.unparse(Rename().visit(ast.parse(rule.expression, mode='eval')))
+        expr.location = (x - 310, y - 200 * (len(expressions) + count))
+        for fetch in used.values():
+            tree.links.new(fetch.outputs[0], expr.inputs['Variables'])
+        tree.links.new(expr.outputs[0], node.inputs['Rules'])
+        count += 1
+    return count
+
+
+_EXTRA_MODEL_INPUTS = (('Bone names', 'SourceIOBoneNamesSocket', False),
+                       ('Drivers', SourceIOKinoraDriverSocket.bl_idname, True))
 
 
 class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
@@ -512,7 +777,7 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
     def init(self, context):
         self.width = 300
         self.model_id = f'kinora:{uuid4()}'
-        for name, socket, multi in (*_host().MODEL_INPUT_SOCKETS, _BONE_NAMES_INPUT):
+        for name, socket, multi in (*_host().MODEL_INPUT_SOCKETS, *_EXTRA_MODEL_INPUTS):
             self.inputs.new(socket, name, use_multi_input=multi)
         # Before Materials: from there on, an update of the tree adds the inputs that are missing.
         self.inputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups', use_multi_input=True)
@@ -523,7 +788,7 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
         the tree; Materials is the last input that init adds."""
         api = _host()
         if 'Materials' in self.inputs and api is not None:
-            for name, socket, multi in (*api.MODEL_INPUT_SOCKETS, _BONE_NAMES_INPUT):
+            for name, socket, multi in (*api.MODEL_INPUT_SOCKETS, *_EXTRA_MODEL_INPUTS):
                 if name not in self.inputs:
                     self.inputs.new(socket, name, use_multi_input=multi)
             if 'Vertex groups' not in self.inputs:
@@ -578,6 +843,162 @@ def _model_outputs(node):
                     seen.add(target.name)
                     todo.append(target)
     return found
+
+
+class SOURCEIO_KINORA_OT_edit_driver_group(Operator):
+    bl_idname = 'sourceio_kinora.edit_driver_group'
+    bl_label = 'Edit Driver Group'
+    bl_description = 'Open the editable driver graph; use the editor breadcrumb to return'
+    node_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        space = context.space_data
+        tree = getattr(space, 'edit_tree', None)
+        group = tree.nodes.get(self.node_name) if tree else None
+        if not isinstance(group, SourceIOKinoraDriverGroupNode):
+            return {'CANCELLED'}
+        inner = group.node_tree if group.node_tree is not None else group.create_tree()
+        inner.use_fake_user = True
+        space.path.append(inner, node=group)
+        return {'FINISHED'}
+
+
+class SOURCEIO_KINORA_OT_generate_bone_remap(Operator):
+    bl_idname = 'sourceio_kinora.generate_bone_remap'
+    bl_label = 'Generate Bone Remap'
+    bl_description = ('List the bones that drivers read, and their original parents, that the export skeleton lacks, '
+                      'suggesting the export bone with the same rest frame when there is exactly one')
+    bl_options = {'UNDO'}
+    tree_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    driver_node: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        import numpy as np
+        from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
+
+        api = _host()
+        tree = bpy.data.node_groups.get(self.tree_name)
+        node = tree.nodes.get(self.driver_node) if tree else None
+        if api is None or node is None:
+            return {'CANCELLED'}
+        resolve = api.GraphResolver()
+        outputs = set(_model_outputs(node))
+        if len(outputs) != 1:
+            self.report({'ERROR'}, 'Connect this node to exactly one Kinora model output')
+            return {'CANCELLED'}
+        warnings = []
+        try:
+            model = api.collect_model(next(iter(outputs)), resolve)
+            group = replace(node.recipe(resolve), automatic=True)
+            scanned = collect_correctives(model.geometries, (group,), warnings.append)
+            rigs = {resolve_geometry_rig(geom.source, geom.rig) for geom in model.geometries} - {None}
+        except (ValueError, RuntimeError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        export = {bone.name: np.array(bone.matrix_local) for rig in rigs for bone in rig.data.bones}
+        missing = {}
+        for shapes in scanned.values():
+            for _, ops in shapes.values():
+                for op in ops:
+                    if not isinstance(op, Transform):
+                        continue
+                    if not op.export_bone and op.bone not in export:
+                        missing.setdefault(op.bone, op.armature)
+                    parent = op.armature.data.bones[op.bone].parent
+                    # An unmapped original parent of a local input is measured against too.
+                    if parent and op.reference_bone == parent.name and parent.name not in export:
+                        missing.setdefault(parent.name, op.armature)
+        text = node.bone_remap or bpy.data.texts.new(f'{node.name} bone remap')
+        text.use_fake_user = True
+        before = text.as_string()
+        mentioned = {line.split('#', 1)[0].partition('=')[0].strip() for line in before.splitlines()}
+        lines = [] if before.strip() else ['# Blender bone = export skeleton bone',
+                                           '# A line without an export bone is ignored.']
+        for name in sorted(set(missing) - mentioned):
+            rest = np.array(missing[name].data.bones[name].matrix_local)
+            matches = [bone for bone, matrix in export.items() if np.allclose(rest, matrix, atol=1e-4, rtol=0)]
+            if len(matches) == 1:
+                lines.append(f'{name} = {matches[0]}')
+            else:
+                hint = f'candidates: {", ".join(matches[:6])}' if matches else 'no export bone has this rest frame'
+                lines.append(f'{name} =  # {hint}')
+        if lines:
+            text.from_string(before + ('\n' if before and not before.endswith('\n') else '') + '\n'.join(lines) + '\n')
+        node.bone_remap = text
+        self.report({'INFO'}, f'Listed {len([line for line in lines if not line.startswith("#")])} bones '
+                              f'missing from the export skeleton in {text.name!r}')
+        return {'FINISHED'}
+
+
+class SOURCEIO_KINORA_OT_generate_drivers(Operator):
+    bl_idname = 'sourceio_kinora.generate_drivers'
+    bl_label = 'Generate Kinora Drivers'
+    bl_description = 'Create editable expressions and shared Bone Fetch nodes from this model’s Blender drivers'
+    bl_options = {'UNDO'}
+    tree_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    driver_node: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    flex_rules_node: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        api = _host()
+        tree = bpy.data.node_groups.get(self.tree_name)
+        if api is None or tree is None:
+            return {'CANCELLED'}
+        resolve = api.GraphResolver()
+        driver = tree.nodes.get(self.driver_node)
+        if driver:
+            outputs = set(_model_outputs(driver))
+        else:
+            from SourceIO.blender_bindings.source1.export_graph.flex_sync import groups_for_tree
+
+            roots = [(tree, tree.nodes.get(self.flex_rules_node)), *groups_for_tree(tree)]
+            outputs = {out for outer, owner in roots if owner for out in outer.nodes
+                       if out.bl_idname == SourceIOKinoraModelOutputNode.bl_idname and owner in resolve.upstream(out)}
+        if len(outputs) != 1:
+            self.report({'ERROR'}, 'Connect to exactly one Kinora model output, or generate from its Drivers node')
+            return {'CANCELLED'}
+        output = next(iter(outputs))
+        warnings = []
+        try:
+            model = api.collect_model(output, resolve)
+            scanned = collect_correctives(model.geometries, (DriverGroup(True, ()),), warnings.append)
+        except (ValueError, RuntimeError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        rules = [rule for shapes in scanned.values() for rule, _ in shapes.values()]
+        if not rules:
+            self.report({'WARNING'}, 'No supported Blender drivers found' + (f': {warnings[0]}' if warnings else ''))
+            return {'CANCELLED'}
+        if driver is None:
+            candidates = [node for node in resolve.upstream(output)
+                          if isinstance(node, (SourceIOKinoraDriverGroupNode, SourceIOKinoraDriversNode))
+                          and not node.mute]
+            driver = next((node for node in candidates if isinstance(node, SourceIOKinoraDriverGroupNode)),
+                          candidates[0] if candidates else None)
+            if driver is None:
+                driver = output.id_data.nodes.new(SourceIOKinoraDriverGroupNode.bl_idname)
+                driver.automatic = False
+                driver.location = (output.location_absolute.x - 320, output.location_absolute.y - 400)
+                output.id_data.links.new(driver.outputs[0], output.inputs['Drivers'])
+        if isinstance(driver, SourceIOKinoraDriverGroupNode):
+            if driver.node_tree is None:
+                driver.create_tree()
+            driver.node_tree.use_fake_user = True
+            sink = driver.sink()
+            collectors = [node for node in resolve.upstream(sink)
+                          if isinstance(node, SourceIOKinoraDriversNode) and not node.mute] if sink else []
+            if len(collectors) != 1:
+                self.report({'ERROR'}, 'Connect one Driver Rules node to the inner Group Output')
+                return {'CANCELLED'}
+            driver = collectors[0]
+        from SourceIO.blender_bindings.ui.export_nodes.model_tree_nodes import paused_updates
+
+        with paused_updates(driver.id_data):
+            count = add_driver_nodes(driver, rules)
+        for warning in warnings:
+            self.report({'WARNING'}, warning)
+        self.report({'INFO'}, f'Generated {count} driver expressions')
+        return {'FINISHED'}
 
 
 class SOURCEIO_KINORA_OT_remove_vertex_group(Operator):
@@ -763,20 +1184,28 @@ class SOURCEIO_KINORA_OT_export_materials(Operator):
 
 _NODES = (SourceIOKinoraModelOutputNode, SourceIOKinoraBakedMaterialNode, SourceIOKinoraPbrMaterialNode,
           SourceIOKinoraEyeMaterialNode, SourceIOKinoraSkinFamilyNode, SourceIOKinoraVertexGroupsNode,
-          SourceIOKinoraPawNode)
+          SourceIOKinoraPawNode, SourceIOKinoraDriverGroupNode, SourceIOKinoraDriversNode,
+          SourceIOKinoraDriverExpressionNode, SourceIOKinoraBoneFetchNode)
 
 class SOURCEIO_KINORA_MT_add(Menu):
     bl_idname = 'SOURCEIO_KINORA_MT_add'
     bl_label = 'Kinora'
 
     def draw(self, context):
+        tree = context.space_data.edit_tree
+        inner = bool(tree.interface.items_tree.get('Drivers'))
         for cls in _NODES:
+            if inner != (cls in {SourceIOKinoraDriversNode, SourceIOKinoraDriverExpressionNode,
+                                 SourceIOKinoraBoneFetchNode}):
+                continue
             op = self.layout.operator('node.add_node', text=cls.bl_label)
             op.type = cls.bl_idname
             op.use_transform = True
 
 
-_CLASSES = (SourceIOKinoraMaterialSocket, SourceIOKinoraVertexGroupsSocket, SourceIOKinoraVertexGroup, *_NODES,
+_CLASSES = (SourceIOKinoraMaterialSocket, SourceIOKinoraVertexGroupsSocket, SourceIOKinoraDriverSocket,
+            SourceIOKinoraBoneFetchSocket, SourceIOKinoraVertexGroup, *_NODES, SOURCEIO_KINORA_OT_generate_drivers,
+            SOURCEIO_KINORA_OT_edit_driver_group, SOURCEIO_KINORA_OT_generate_bone_remap,
             SOURCEIO_KINORA_UL_vertex_groups, SOURCEIO_KINORA_OT_remove_vertex_group, SOURCEIO_KINORA_OT_browse_model,
             SOURCEIO_KINORA_OT_export_model, SOURCEIO_KINORA_OT_export_materials, SOURCEIO_KINORA_OT_import_model,
             SOURCEIO_KINORA_MT_add)

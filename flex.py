@@ -4,12 +4,14 @@ import ast
 
 import numpy as np
 
+from .correctives import Transform
+
 
 _BINARY = {ast.Add: 'add', ast.Sub: 'sub', ast.Mult: 'mul', ast.Div: 'div'}
 
 
 class Face:
-    def __init__(self, api, captures, entries, advanced):
+    def __init__(self, api, captures, entries, advanced, correctives, specs):
         """``captures``: geometry key to its capture, with the shapes that the flex rules derive."""
         self.api = api
         self.controllers = []
@@ -17,13 +19,39 @@ class Face:
         self.descs = []
         self.rules = []
         self.morphs = []
+        self.pose_inputs = []
+        self._pose_places = {}
+        self._correctives = correctives
+        self._specs = specs
         self._places = {}
         self._descs = {}
         self._setups = {key: api.flex_setup(capture, entries.get(key), advanced.get(key))
                         for key, capture in captures.items()}
         # Eyelids look for the up-down controller of the eyes in the whole model, so all controllers come first.
-        for setup in filter(None, self._setups.values()):
+        for key, setup in self._setups.items():
+            if setup is None:
+                continue
+            rules = correctives.get(key, {})
+            replaced, required = set(), set()
+            if rules:
+                remaining = {shape.name.casefold() for mesh in captures[key].meshes for shape in mesh.shapes
+                             if (mesh.name, shape.name) not in rules}
+                overridden = {shape.casefold() for _, shape in rules} - remaining
+                if setup.rules:
+                    for kind, flex, expr in setup.rules:
+                        places = replaced if flex.casefold() in overridden else required
+                        if kind == 'expression':
+                            places.update((match[1] or match[2]).casefold() for match in api.FLEX_REFERENCE.finditer(expr))
+                        elif kind != 'local':
+                            places.add(flex.casefold())
+                else:
+                    replaced = overridden
+                    required = remaining | {part for shape in remaining for part in shape.split('_')}
             for control in setup.controls:
+                if replaced:
+                    slots = {control.name.casefold(), *(raw.casefold() for raw in control.raw)}
+                    if slots & replaced and not slots & required:
+                        continue
                 if setup.rules:
                     self._controller(control.name, control.minimum, control.maximum, 'default')
                 else:
@@ -143,18 +171,35 @@ class Face:
                 return self._desc(shape, [{'fetch1': self._places[flex.casefold()]}]), None
         return None
 
+    def _pose_ops(self, rule):
+        for op in rule:
+            if isinstance(op, Transform):
+                place = self._pose_places.get(op)
+                if place is None:
+                    payload = self._specs[op]
+                    token = tuple(payload.values())
+                    place = self._pose_places.get(token)
+                    if place is None:
+                        place = self._pose_places[token] = len(self.pose_inputs)
+                        self.pose_inputs.append(payload)
+                    self._pose_places[op] = place
+                yield {'fetch_pose': place}
+            else:
+                yield op
+
     def add_mesh(self, key, mesh, deltas):
         """Add the morphs of a mesh; ``deltas(shape)`` gives the moved vertices, their source vertices and changes."""
         setup = self._setups[key]
         for shape in mesh.shapes:
-            descs = (self._ruled if setup.rules else self._combination)(setup, shape.name)
-            if descs is None:
+            rule = self._correctives.get(key, {}).get((mesh.name, shape.name))
+            descs = (self._ruled if setup.rules else self._combination)(setup, shape.name) if rule is None else None
+            if descs is None and rule is None:
                 raise ValueError(f'{mesh.name}: no flex controller or rule drives shape key {shape.name!r}; '
                                  'add one, or mute the shape key')
             vertices, sources, positions, normals = deltas(shape)
             if not len(vertices):
                 continue
-            desc, pair = descs
+            desc, pair = descs if rule is None else (self._desc(shape.name, list(self._pose_ops(rule))), None)
             morph = dict(flex_desc=desc, vertices=vertices, positions=positions, normals=normals)
             if pair is not None:
                 morph['pair'] = pair
@@ -167,7 +212,7 @@ class Face:
     def payload(self):
         """The face, or None without flexes. Controllers that no control sets yet get sliders, left_X with right_X
         as one stereo slider X."""
-        if not self.controllers:
+        if not self.controllers and not self.rules:
             return None
         used = {control[slot] for control in self.controls for slot in ('controller', 'left', 'right', 'value')
                 if slot in control}
@@ -187,4 +232,4 @@ class Face:
             else:
                 controls.append(dict(name=controller['name'], remap='passthrough', stereo=False, controller=place))
         return dict(flex_descs=self.descs, controllers=self.controllers, controls=controls, rules=self.rules,
-                    morphs=self.morphs)
+                    morphs=self.morphs, **({'pose_inputs': self.pose_inputs} if self.pose_inputs else {}))

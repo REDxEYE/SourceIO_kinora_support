@@ -6,6 +6,7 @@ import numpy as np
 from mathutils import Euler, Matrix
 
 from .bake import udims_of
+from .correctives import Transform, bind as bind_correctives, collect as collect_correctives
 from .flex import Face
 from .recipe import mesh_record, pack
 
@@ -423,7 +424,7 @@ def _vertex_groups(picked, names, warnings):
 
 
 def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None, layout=None,
-                 *, export_scale=1.0, bone_names=()):
+                 *, export_scale=1.0, bone_names=(), drivers=()):
     """`vertex_group_names`: the vertex groups of the meshes to write into the model; `warnings` gets the problems
     that do not stop the export; `layout` gets the records of the meshes for the recipe of the file."""
     if len({group.casefold() for group in vertex_group_names}) != len(vertex_group_names):
@@ -445,6 +446,11 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
     entries = original_entries.copy()
     rig = None
     keep_bones = api.used_bones(source)
+    warn = warnings.append if warnings is not None else lambda _: None
+    scanned = collect_correctives(source.geometries, drivers, warn) if drivers else {}
+    if scanned:
+        keep_bones |= {name for rules in scanned.values() for _, ops in rules.values() for op in ops
+                       if isinstance(op, Transform) for name in (op.bone, op.export_bone, op.reference_bone) if name}
     for geom in source.geometries:
         if geom.vertex_animations:
             raise ValueError(f'{geom.key}: vertex animation is not supported')
@@ -478,12 +484,14 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
     advanced, errors = api.advanced_flex(source)
     if errors:
         raise ValueError('; '.join(f'Advanced flex Text {text!r}: {error}' for text, error in errors.items()))
-    face = Face(api, shaped, entries, advanced)
     from SourceIO.blender_bindings.source1.model_export.procedural_bones import expand_jiggle_chains
 
     rules = tuple(expand_jiggle_chains(source.procedural))
     skeleton = Skeleton(rig, scale, (rule.bone for rule in rules
                                     if isinstance(rule, api.JiggleBoneRecipe) and rule.y_forward), bone_names)
+    correctives, specs = (bind_correctives(scanned, source.geometries, originals, skeleton, BASIS, JIGGLE_Y_TIP, warn)
+                          if scanned else ({}, {}))
+    face = Face(api, shaped, entries, advanced, correctives, specs)
     attachments = skeleton.attach(source, api, rules, export_scale)
     eyeballs = skeleton.eyes(source.models, attachments)
     if eyeballs:

@@ -12,6 +12,7 @@ import numpy as np
 
 VERSION = 1
 MATERIAL_NODES = {'SourceIOKinoraPbrMaterialNode', 'SourceIOKinoraBakedMaterialNode', 'SourceIOKinoraEyeMaterialNode'}
+_GROUP_NODES = {'SourceIOFlexGroupNode', 'SourceIOKinoraDriverGroupNode'}
 _BASE = ('name', 'label', 'width', 'hide', 'mute', 'use_custom_color', 'color')
 # Previews and drivers act on the scene when they are set, and the rest belongs to one file.
 _SKIPPED = {'rna_type', 'node_tree', 'live_preview', 'use_drivers', 'driver_state', 'driver_error', 'driver_object',
@@ -138,7 +139,7 @@ class _TreeReader:
                 record['location'] = list(node.location_absolute)
             if uid := node.get('sourceio_node_id'):
                 record['uid'] = uid
-            if node.bl_idname == 'SourceIOFlexGroupNode' and node.node_tree is not None:
+            if node.bl_idname in _GROUP_NODES and node.node_tree is not None:
                 record['tree'] = node.node_tree.name
                 if node.node_tree.name not in self.trees:
                     self.trees[node.node_tree.name] = None
@@ -229,11 +230,12 @@ def decode_recipe(data):
 class TreeBuilder:
     """Makes the nodes of a recipe again. `ids`: the type and saved name of each datablock to the new one."""
 
-    def __init__(self, recipe, ids, material_node, warnings):
+    def __init__(self, recipe, ids, material_node, warnings, made):
         self.recipe = recipe
         self.ids = ids
         self.material_node = material_node
         self.warnings = warnings
+        self.made = made
 
     def _set(self, item, name, value):
         prop = item.bl_rna.properties.get(name)
@@ -270,6 +272,8 @@ class TreeBuilder:
             node = self.material_node(tree, record)
         else:
             node = tree.nodes.new(record['type'])
+            if node.bl_idname in _GROUP_NODES and node.node_tree is not None:
+                self.made.append(node.node_tree)
             self._fill(node, record['props'])
         for name in _BASE:
             setattr(node, name, record[name])

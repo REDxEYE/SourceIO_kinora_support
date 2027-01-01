@@ -694,7 +694,7 @@ class _Importer:
         return node
 
     def _recipe_tree(self, tree):
-        builder = TreeBuilder(self.recipe, self.ids, self._material_node, self.warnings)
+        builder = TreeBuilder(self.recipe, self.ids, self._material_node, self.warnings, self.made)
         nodes = builder.build(tree, self.recipe['tree'])
         for node in nodes:
             if getattr(node, 'stereo_balance_groups', ''):

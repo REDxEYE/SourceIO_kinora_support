@@ -33,6 +33,12 @@ It also works as a legacy add-on: put the folder `SourceIO_kinora_support` into 
 
 The add-on finds your Kinora library by itself. Exporting again writes only what changed, and **Export Materials Only** updates the look without touching the mesh.
 
+For pose correctives, connect **Kinora Drivers** to **Drivers** on the model output. It reads supported Blender bone drivers from every mesh in that model. **Generate Kinora Drivers** on the **Flex rule group** or **Kinora Drivers** node builds editable expressions inside the **Kinora Drivers** group. Choose **Edit Driver Group** to reach its **Driver Expression** and **Bone Fetch** nodes. The inner tree has a fake user, so it stays in the `.blend` even if you remove the outer node. Uncheck **Export driver** or mute an expression to leave the shape as an ordinary flex, even if **Read Blender drivers** is on.
+
+A driver that reads a bone the export skeleton doesn't have is skipped, and the shape stays an ordinary flex. Fix that with a **Bone remap** table on the **Kinora Drivers** node: lines of `Blender bone = export skeleton bone`. **Generate Bone Remap** lists the missing bones and suggests the export bone whose rest frame matches exactly (or lists the candidates when several match). A Bone Fetch node can also name an **Export bone** directly. A remapped bone must have the same rest frame as the original, and for local channels its parent must too. Bones whose parent only changed to a bone with an identical rest frame are accepted with one warning, since the value then matches only if the new parent moves like the old one.
+
+Corrective rules can combine local bone translation, local Euler angles, and model-space Euler angles using arithmetic, `clamp`, `min`, `max`, `sin`, `cos`, `tan`, `abs`, `sqrt`, `floor`, and `ceil`. They need a Kinora build with pose-driven flex support. Shape-to-shape drivers stay out of bone conversion. Exporting a corrective retains the bones it reads but does not recreate the Blender rig that moves them.
+
 # Import
 
 **File > Import > Kinora Model (.kmodel2)** brings a model back with its armature, shape keys, materials and the node tree that it was exported with. Modifiers come back applied, and baked materials as finished textures. See [the wiki](https://github.com/REDxEYE/SourceIO_kinora_support/wiki/Import).

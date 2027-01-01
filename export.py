@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import bpy
 import numpy as np
 
+from .correctives import DriverGroup
 from .library import destination, ensure_root, models_folder
 from .materials import KinoraMaterial, Materials
 from .model import KinoraVertexGroups, encode_model, unit_scale
@@ -119,6 +120,7 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
     resolve = api.GraphResolver()
     source = api.collect_model(output, resolve)
     renames = api.optional_one(output, 'Bone names', resolve, BoneRenameRecipe)
+    drivers = tuple(api.many_inputs(output, 'Drivers', resolve, DriverGroup)) if 'Drivers' in output.inputs else ()
     rig_path = path.with_suffix('.krig2')
     keep_rig = source.sfm_rig is not None and rig_path.exists() and not replace_rig
     linked_materials = _linked_materials(api, output, resolve)
@@ -133,7 +135,8 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
         scale = unit_scale(scene) * output.export_scale
         payload, skeleton = encode_model(api, source, identity, path.stem, scale, materials,
                                          _vertex_group_names(api, output, resolve), warnings, layout,
-                                         export_scale=output.export_scale, bone_names=renames.names if renames else ())
+                                         export_scale=output.export_scale, bone_names=renames.names if renames else (),
+                                         drivers=drivers)
         payload['recipe'] = encode_recipe(output, source, scale, layout, skeleton, materials.split_names())
         if rig_path.is_file() and (not replace_rig or source.sfm_rig is None):
             old_recipe = decode_recipe(writer.read_recipe(path)) if path.is_file() else None
