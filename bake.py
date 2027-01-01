@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from hashlib import file_digest, sha256
+from hashlib import blake2b, file_digest
 from pathlib import Path
 import re
 
@@ -188,7 +188,7 @@ class _Digest:
     """What a bake depends on, read without baking."""
 
     def __init__(self):
-        self.hash = sha256()
+        self.hash = blake2b(digest_size=32)  # Not SHA-256, for speed: see `Materials._digest`.
         self.seen = set()
 
     def add(self, *values):
@@ -255,10 +255,10 @@ class _Digest:
         elif image.source == 'TILED':
             for file in sorted(path.parent.glob(re.sub('<UDIM>|<UVTILE>', '*', path.name))):
                 with file.open('rb') as stream:
-                    self.hash.update(file_digest(stream, 'sha256').digest())
+                    self.hash.update(file_digest(stream, 'blake2b').digest())
         elif path.is_file():
             with path.open('rb') as stream:
-                self.hash.update(file_digest(stream, 'sha256').digest())
+                self.hash.update(file_digest(stream, 'blake2b').digest())
         else:
             self.add(str(path))
 
