@@ -497,7 +497,7 @@ class _Geometry:
         return rigid
 
 
-def _armature(context, model, recipe, scale, collection, made):
+def _armature(context, model, names, recipe, scale, collection, made):
     if not model.get('bones'):
         return None
     record = recipe.get('rig') or {}
@@ -510,10 +510,10 @@ def _armature(context, model, recipe, scale, collection, made):
     data.display_type = record.get('display', 'OCTAHEDRAL')
     binds = []
     y_tip = set(record.get('y_tip', ()))
-    for bone in model['bones']:
+    for name, bone in zip(names, model['bones'], strict=True):
         bind = np.linalg.inv(np.array([*bone['inverse_bind'], (0, 0, 0, 1)], dtype=np.float64))
         rotation = BASIS.T @ bind[:3, :3]
-        if bone['name'] in y_tip:
+        if name in y_tip:
             rotation = rotation @ JIGGLE_Y_TIP.T
         left, _, right = np.linalg.svd(rotation)
         # A bone of Blender has no scale and is no mirror, as a few of SFM are.
@@ -530,15 +530,15 @@ def _armature(context, model, recipe, scale, collection, made):
     bpy.ops.object.mode_set(mode='EDIT')
     try:
         for i, bone in enumerate(model['bones']):
-            edit = data.edit_bones.new(bone['name'])
-            known = record.get('bones', {}).get(bone['name'])
+            edit = data.edit_bones.new(names[i])
+            known = record.get('bones', {}).get(names[i])
             if not np.isfinite(lengths[i]):  # The parent, which comes first, has a length by now.
                 lengths[i] = lengths[bone['parent']] / 2 if bone['parent'] is not None else 1 / scale
             edit.length = known[0] if known else max(lengths[i], 0.05 / scale)
             edit.matrix = Matrix(binds[i].tolist())
             edit.use_deform = known[1] if known else True
             if bone['parent'] is not None:
-                edit.parent = data.edit_bones[model['bones'][bone['parent']]['name']]
+                edit.parent = data.edit_bones[names[bone['parent']]]
     finally:
         bpy.ops.object.mode_set(mode='OBJECT')
     return rig
@@ -568,7 +568,9 @@ class _Importer:
         self.assets = _Assets(writer, path.parent, self.model, self.scale, self.made, warnings)
         self.ids = self.assets.ids
         self.geometry = _Geometry(self.model, self.scale)
-        self.bones = [bone['name'] for bone in self.model.get('bones', ())]
+        aliases = ((self.recipe or {}).get('rig') or {}).get('bone_names', {})
+        originals = {alias: name for name, alias in aliases.items()}
+        self.bones = [originals.get(bone['name'], bone['name']) for bone in self.model.get('bones', ())]
         self.options = {}
 
     def _slot_material(self, slot):
@@ -795,7 +797,7 @@ class _Importer:
         self.collection = bpy.data.collections.new(self.model['name'])
         self.made.append(self.collection)
         context.scene.collection.children.link(self.collection)
-        self.rig = _armature(context, self.model, self.recipe or {}, self.scale, self.collection, self.made)
+        self.rig = _armature(context, self.model, self.bones, self.recipe or {}, self.scale, self.collection, self.made)
         tree = bpy.data.node_groups.new(self.recipe['tree_name'] if self.recipe else self.model['name'],
                                         self.api.MODEL_TREE_ID)
         self.made.append(tree)

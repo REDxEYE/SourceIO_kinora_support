@@ -492,6 +492,9 @@ class SourceIOKinoraPawNode(_ModelTreeNode, Node):
         return chain  # The export finds this node by itself.
 
 
+_BONE_NAMES_INPUT = ('Bone names', 'SourceIOBoneNamesSocket', False)
+
+
 class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
     bl_idname = 'SourceIOKinoraModelOutputNode'
     bl_label = 'Kinora model output'
@@ -509,7 +512,7 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
     def init(self, context):
         self.width = 300
         self.model_id = f'kinora:{uuid4()}'
-        for name, socket, multi in _host().MODEL_INPUT_SOCKETS:
+        for name, socket, multi in (*_host().MODEL_INPUT_SOCKETS, _BONE_NAMES_INPUT):
             self.inputs.new(socket, name, use_multi_input=multi)
         # Before Materials: from there on, an update of the tree adds the inputs that are missing.
         self.inputs.new(SourceIOKinoraVertexGroupsSocket.bl_idname, 'Vertex groups', use_multi_input=True)
@@ -520,7 +523,7 @@ class SourceIOKinoraModelOutputNode(_ModelTreeNode, Node):
         the tree; Materials is the last input that init adds."""
         api = _host()
         if 'Materials' in self.inputs and api is not None:
-            for name, socket, multi in api.MODEL_INPUT_SOCKETS:
+            for name, socket, multi in (*api.MODEL_INPUT_SOCKETS, _BONE_NAMES_INPUT):
                 if name not in self.inputs:
                     self.inputs.new(socket, name, use_multi_input=multi)
             if 'Vertex groups' not in self.inputs:

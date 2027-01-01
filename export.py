@@ -11,7 +11,7 @@ import numpy as np
 from .library import destination, ensure_root, models_folder
 from .materials import KinoraMaterial, Materials
 from .model import KinoraVertexGroups, encode_model, unit_scale
-from .recipe import encode_recipe
+from .recipe import decode_recipe, encode_recipe
 from .rig import check_kept_rig, encode_rig, preserve_legacy_operator_ids
 
 
@@ -103,6 +103,8 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
     """Exports the model; the problems that do not stop it are added to the list `warnings`.
 
     Without `replace_rig`, a rig file that is already there stays as it is."""
+    from SourceIO.blender_bindings.source1.model_export.prop_qc import BoneRenameRecipe
+
     writer = _open_writer(api)
     models_folder.cache_clear()
     path = destination(output.model_path)
@@ -116,6 +118,7 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
         raise ValueError(f'{path.parent} already contains {others[0].name}; use one model per Kinora folder')
     resolve = api.GraphResolver()
     source = api.collect_model(output, resolve)
+    renames = api.optional_one(output, 'Bone names', resolve, BoneRenameRecipe)
     rig_path = path.with_suffix('.krig2')
     keep_rig = source.sfm_rig is not None and rig_path.exists() and not replace_rig
     linked_materials = _linked_materials(api, output, resolve)
@@ -130,9 +133,13 @@ def export_model(api, output, scene, *, overwrite=False, replace_rig=False, warn
         scale = unit_scale(scene) * output.export_scale
         payload, skeleton = encode_model(api, source, identity, path.stem, scale, materials,
                                          _vertex_group_names(api, output, resolve), warnings, layout,
-                                         export_scale=output.export_scale)
-        payload['recipe'] = encode_recipe(output, source, scale, layout, skeleton.rig,
-                                          materials.split_names(), skeleton.y_tip)
+                                         export_scale=output.export_scale, bone_names=renames.names if renames else ())
+        payload['recipe'] = encode_recipe(output, source, scale, layout, skeleton, materials.split_names())
+        if rig_path.is_file() and (not replace_rig or source.sfm_rig is None):
+            old_recipe = decode_recipe(writer.read_recipe(path)) if path.is_file() else None
+            old_names = ((old_recipe or {}).get('rig') or {}).get('bone_names', {})
+            if old_names != skeleton.bone_names:
+                raise ValueError('Bone names changed; link the SFM rig and tick Replace existing rig')
         if keep_rig:
             check_kept_rig(writer.inspect_rig(rig_path), identity,
                            {bone['name'].casefold() for bone in payload['bones']})

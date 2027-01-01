@@ -135,13 +135,22 @@ def _mesh_streams(mesh, world, scale, needs_tangents):
 
 
 class Skeleton:
-    def __init__(self, rig, scale, y_tip=()):
+    def __init__(self, rig, scale, y_tip=(), bone_names=()):
         self.rig = rig
         self.scale = scale
         self.y_tip = frozenset(y_tip)
         self.indices = {} if rig is None else {bone.name: i for i, bone in enumerate(rig.bones)}
-        if len({name.lower() for name in self.indices}) != len(self.indices):
-            raise ValueError('Kinora bone names must not differ only by case')
+        self.bone_names = {}
+        if bone_names:
+            known = bpy.data.objects[rig.name].data.bones if rig is not None else ()
+            for original, alias in bone_names:
+                if original not in known:
+                    raise ValueError(f'Bone rename: {original!r} is not in the export armature')
+                if original in self.indices and original != alias:
+                    self.bone_names[original] = alias
+        names = [self.export_name(name).casefold() for name in self.indices]
+        if len(set(names)) != len(names):
+            raise ValueError('Exported Kinora bone names must be unique ignoring case')
         self.parents = {} if rig is None else {bone.name: bone.parent for bone in rig.bones}
         self.from_world = np.eye(4) if rig is None else np.linalg.inv(rig.matrix_world)
         self.bind = {}
@@ -161,9 +170,12 @@ class Skeleton:
             self.bind[bone.name] = matrix
             local = matrix if bone.parent is None else np.linalg.solve(self.bind[bone.parent], matrix)
             self.locals[bone.name] = local
-            self.bones.append(dict(name=bone.name, parent=self.indices.get(bone.parent),
+            self.bones.append(dict(name=self.export_name(bone.name), parent=self.indices.get(bone.parent),
                                    position=local[:3, 3].tolist(), rotation=xyzw(local[:3, :3]),
                                    inverse_bind=np.linalg.inv(matrix)[:3].tolist()))
+
+    def export_name(self, name):
+        return self.bone_names.get(name, name)
 
     def index(self, name):
         if name not in self.indices:
@@ -411,7 +423,7 @@ def _vertex_groups(picked, names, warnings):
 
 
 def encode_model(api, source, identity, name, scale, materials, vertex_group_names=(), warnings=None, layout=None,
-                 *, export_scale=1.0):
+                 *, export_scale=1.0, bone_names=()):
     """`vertex_group_names`: the vertex groups of the meshes to write into the model; `warnings` gets the problems
     that do not stop the export; `layout` gets the records of the meshes for the recipe of the file."""
     if len({group.casefold() for group in vertex_group_names}) != len(vertex_group_names):
@@ -471,7 +483,7 @@ def encode_model(api, source, identity, name, scale, materials, vertex_group_nam
 
     rules = tuple(expand_jiggle_chains(source.procedural))
     skeleton = Skeleton(rig, scale, (rule.bone for rule in rules
-                                    if isinstance(rule, api.JiggleBoneRecipe) and rule.y_forward))
+                                    if isinstance(rule, api.JiggleBoneRecipe) and rule.y_forward), bone_names)
     attachments = skeleton.attach(source, api, rules, export_scale)
     eyeballs = skeleton.eyes(source.models, attachments)
     if eyeballs:

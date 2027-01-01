@@ -201,12 +201,14 @@ def encode_rig(api, source, skeleton, model_id, attachments, paws=(), vertices=N
     reach = {limb[2]: distance(limb[4], limb[5]) + distance(limb[5], limb[6]) for limb in layout.limbs}
     longest = max(reach.values(), default=32.0)
     handles, operations = [], []
+    exported = skeleton.export_name
 
     def handle(name, parent, group, shape, size, side='middle'):
         kind, target = stand_in.get(parent[1], parent)
         parent_frame = shown[target] if kind == 'handle' else bind[target] if kind == 'bone' else np.eye(4)
         loc = np.linalg.solve(parent_frame, shown[name])
-        handles.append(dict(id=name, name=name, group=group, parent=_ref(kind, target), spaces=[],
+        handles.append(dict(id=name, name=name, group=group,
+                            parent=_ref(kind, exported(target) if kind == 'bone' else target), spaces=[],
                             position=loc[:3, 3].tolist(), orientation=xyzw(loc[:3, :3]),
                             shape=shape, size=size, color={'side': side}))
 
@@ -216,12 +218,13 @@ def encode_rig(api, source, skeleton, model_id, attachments, paws=(), vertices=N
         # Without an offset the bone takes the frame that the handle has in SFM, not the turned one.
         rest = bind[follower] if keep_offset else frames[name] if kind == 'handle' else matrix
         offset = np.linalg.solve(matrix, rest)
-        return dict(object=_ref(kind, name), weight=weight, position=offset[:3, 3].tolist(),
+        return dict(object=_ref(kind, exported(name) if kind == 'bone' else name), weight=weight,
+                    position=offset[:3, 3].tolist(),
                     orientation=xyzw(offset[:3, :3]), scale=1.0)
 
     def constraint(operator_id, kind, follower, targets, name):
         operations.append(dict(id=operator_id, name=name, enabled=True,
-                               kind='constraint', type=kind, follower=follower, targets=targets,
+                               kind='constraint', type=kind, follower=exported(follower), targets=targets,
                                settings=_SETTINGS, weight=1.0))
 
     handle('rig_root', ('root', None), 'RigBody', 'pad', 0.5 * longest)
@@ -253,13 +256,15 @@ def encode_rig(api, source, skeleton, model_id, attachments, paws=(), vertices=N
         handle(pole, ('handle', pole_parent), group, 'diamond', 0.06 * reach[name], side)
         if name in feet:
             operations.append(dict(id=_operator_id('paw', layout.node_ids.get(name)), name=name, enabled=True,
-                                   kind='paw', bones=(start, middle, end, toe_bones[toe]), handle=name,
+                                   kind='paw', bones=tuple(map(exported, (start, middle, end, toe_bones[toe]))),
+                                   handle=name,
                                    pole={'handle': pole}, soft=0.05, foot=feet[name][1], weight=1.0, fk_ik=1.0,
                                    knee=0.0, heel=0.0))
             continue
         operations.append(dict(id=_operator_id('ik', layout.node_ids.get(name)), name=name,
                                enabled=True, kind='two_bone_ik',
-                               bones=(start, middle, end), handle=name, pole={'handle': pole}, soft=0.0,
+                               bones=tuple(map(exported, (start, middle, end))), handle=name,
+                               pole={'handle': pole}, soft=0.0,
                                foot=None, weight=1.0, fk_ik=1.0, knee=0.0))
         if toe:
             bone = next(bone for name, bone, _, _ in layout.fk if name == toe)
@@ -280,4 +285,4 @@ def encode_rig(api, source, skeleton, model_id, attachments, paws=(), vertices=N
     for bone in hidden:
         skeleton.index(bone)
     return dict(model_id=model_id, handles=handles, operators=operations,
-                overrides=[dict(bone=bone, hidden=True, name=None, group=None) for bone in sorted(hidden)])
+                overrides=[dict(bone=exported(bone), hidden=True, name=None, group=None) for bone in sorted(hidden)])
